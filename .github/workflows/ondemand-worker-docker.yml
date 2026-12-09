@@ -62,6 +62,6 @@ jobs:
       - name: smoke test the cpu image (starts, answers /health)
         if: matrix.target == 'cpu' && github.event_name != 'pull_request'
         run: |
-          docker run -d --name w -p 8780:8780 ${{ steps.meta.outputs.repo }}:cpu
+          docker run -d --name worker-smoke -p 8780:8780 ${{ steps.meta.outputs.repo }}:cpu
           for i in $(seq 30); do curl -fs http://127.0.0.1:8780/health && break; sleep 2; done
-          curl -fs http://127.0.0.1:8780/models | head -c 600; docker logs w | tail -5
+          curl -fs http://127.0.0.1:8780/models | head -c 600; docker logs worker-smoke | tail -5

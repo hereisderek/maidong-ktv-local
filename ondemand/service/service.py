@@ -16,7 +16,6 @@ What it does
 Standard library only. Python 3.9+.
 """
 import argparse
-import hashlib
 import hmac
 import html
 import http.client
@@ -30,131 +29,18 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.1.0"
+import logsetup
+from catalog import Catalog
+from index import Index
+from pinyin import Pinyin
+from sources import LocalSource, SourceManager, VIDEO_EXT
+
+VERSION = "0.2.0"
 log = logging.getLogger("service")
 
-AUDIO_EXT = {".flac", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".wma", ".ape"}
-VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".mpg", ".mpeg", ".ts", ".webm"}
-MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
 CTYPES = {".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav",
           ".ogg": "audio/ogg", ".opus": "audio/ogg", ".mp4": "video/mp4", ".mkv": "video/x-matroska", ".lrc": "text/plain; charset=utf-8"}
-
-# a file whose title carries one of these markers is already an instrumental
-INSTR_RE = re.compile(r"[(（\[【]\s*(?:纯?伴奏|純?伴奏|instrumental|karaoke(?:\s+version)?|off\s*vocal|backing\s*track|inst\.?)\s*[)）\]】]", re.I)
-TRACK_NO_RE = re.compile(r"^\s*(?:\d{1,2}[-.]\s*)?\d{1,3}[\s._-]+")
 FINISHED = ("done", "failed")
-
-
-# ---------------------------------------------------------------- library
-def norm_key(text):
-    """Comparison key for titles: lower case, no spaces or punctuation."""
-    return re.sub(r"[\W_]+", "", text.lower())
-
-
-def guess_language(text):
-    if re.search(r"[぀-ヿ]", text):
-        return "日语"
-    if re.search(r"[가-힯]", text):
-        return "韩语"
-    if re.search(r"[一-鿿]", text):
-        return "国语"
-    return "英语"
-
-
-def parse_meta(rel):
-    """(singer, title, album) from a path relative to the library root."""
-    parts = Path(rel).parts
-    stem = Path(rel).stem
-    title = TRACK_NO_RE.sub("", stem).strip() or stem
-    singer = album = ""
-    if len(parts) >= 3:
-        singer, album = parts[-3], parts[-2]
-    elif len(parts) == 2:
-        album = parts[0]
-    if not singer and " - " in title:
-        singer, title = [x.strip() for x in title.split(" - ", 1)]
-    elif singer and title.startswith(singer + " - "):
-        title = title[len(singer) + 3:]
-    return singer, title, album
-
-
-class Song:
-    __slots__ = ("id", "rel", "path", "title", "singer", "album", "lyric", "instrumental_src", "is_instrumental")
-
-    def __init__(self, **kw):
-        for k in self.__slots__:
-            setattr(self, k, kw.get(k))
-
-    @property
-    def video(self):
-        return self.path.suffix.lower() in VIDEO_EXT
-
-
-class Library:
-    def __init__(self, music_dir, cache_dir, fmt="mp3"):
-        self.music, self.cache, self.fmt = Path(music_dir).resolve(), Path(cache_dir).resolve(), fmt
-        self.songs = {}
-        self.scanned_at = 0.0
-        self.lock = threading.Lock()
-
-    def song_id(self, rel):
-        return hashlib.sha1(rel.encode("utf-8")).hexdigest()[:16]
-
-    def cache_path(self, song):
-        return self.cache / (str(Path(song.rel).with_suffix("")) + ".accompany." + self.fmt)
-
-    def ready_path(self, song):
-        """The instrumental file when it exists: the paired standalone file or the cached split."""
-        if song.instrumental_src:
-            return song.instrumental_src
-        p = self.cache_path(song)
-        return p if p.is_file() and p.stat().st_size > 0 else None
-
-    def scan(self):
-        found, instr = {}, []
-        for root, dirs, files in os.walk(self.music):
-            rootp = Path(root).resolve()
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and (rootp / d).resolve() != self.cache)
-            for name in sorted(files):
-                p = Path(root) / name
-                if p.suffix.lower() not in MEDIA_EXT or name.startswith("."):
-                    continue
-                rel = p.relative_to(self.music).as_posix()
-                singer, title, album = parse_meta(rel)
-                lrc = p.with_suffix(".lrc")
-                song = Song(id=self.song_id(rel), rel=rel, path=p, title=title, singer=singer, album=album,
-                            lyric=lrc if lrc.is_file() else None, instrumental_src=None, is_instrumental=bool(INSTR_RE.search(title)))
-                (instr if song.is_instrumental else []).append(song)
-                found[song.id] = song
-        # pair each standalone instrumental with the vocal version in the same folder, drop it from the catalog
-        by_key = {}
-        for s in found.values():
-            if not s.is_instrumental:
-                by_key.setdefault((Path(s.rel).parent.as_posix(), norm_key(s.title)), []).append(s)
-        paired = 0
-        for ins in instr:
-            key = (Path(ins.rel).parent.as_posix(), norm_key(INSTR_RE.sub("", ins.title)))
-            targets = by_key.get(key)
-            if targets:
-                for t in targets:
-                    t.instrumental_src = ins.path
-                    t.lyric = t.lyric or ins.lyric
-                del found[ins.id]
-                paired += 1
-            else:
-                ins.instrumental_src = ins.path          # unpaired: sing along to it as it is, never split it
-        with self.lock:
-            self.songs, self.scanned_at = found, time.time()
-        log.info("library: %d songs, %d paired with a standalone instrumental", len(found), paired)
-        return len(found)
-
-    def get(self, sid):
-        with self.lock:
-            return self.songs.get(sid)
-
-    def all(self):
-        with self.lock:
-            return list(self.songs.values())
 
 
 # ---------------------------------------------------------------- worker client
@@ -347,11 +233,22 @@ class Jobs:
 
 
 # ---------------------------------------------------------------- HTTP
-def catalog_entry(song, base, library, with_original):
+def pace_amount(size, sent, progress, chunk):
+    """Bytes to send now while the split runs: enough that the share of the file sent follows the conversion progress
+    (so the app's download bar shows the real progress), never less than `chunk` (a keep-alive), and always holding
+    back the last `chunk` bytes until the instrumental is ready."""
+    ceiling = max(0, size - chunk)
+    target = int(ceiling * max(0, min(progress, 99)) / 100)
+    return max(0, min(max(chunk, target - sent), ceiling - sent)) if sent < ceiling else 0
+
+
+def catalog_entry(song, base, with_original):
     q = "/song/" + song.id
-    entry = {"id": song.id, "title": song.title, "singer": song.singer or "未知", "album": song.album,
-             "category": "全部", "language": guess_language(song.title + song.singer), "pinyin": "",
+    entry = {"id": song.id, "title": song.title, "singer": song.singer or "未知", "album": song.album or "",
+             "category": "全部", "language": song.language or "国语",
              "url": base + q + "/main", "accompanyUrl": base + q + "/accompany"}
+    if song.pinyin:                       # absent when there is no pinyin table: the app then uses its own fallback
+        entry["pinyin"], entry["pinyinFull"] = song.pinyin, song.pinyin_full
     if with_original:
         entry["originalUrl"] = base + q + "/original"
     if song.lyric:
@@ -359,8 +256,9 @@ def catalog_entry(song, base, library, with_original):
     return entry
 
 
-def make_handler(lib, jobs, worker, settings):
+def make_handler(cat, jobs, worker, mgr, settings):
     token = settings["token"]
+    counter = iter(range(1, 1 << 62))
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -368,6 +266,14 @@ def make_handler(lib, jobs, worker, settings):
 
         def log_message(self, fmt, *args):
             log.debug("%s %s", self.address_string(), fmt % args)
+
+        def log_request(self, code="-", size="-"):
+            t0 = getattr(self, "_t0", None)
+            log.debug("req#%s %s %s -> %s %s ms client=%s", getattr(self, "_rid", "-"), self.command, self.path, code,
+                      "%.0f" % ((time.time() - t0) * 1000) if t0 else "?", self.client_address[0])
+
+        def begin(self):
+            self._t0, self._rid = time.time(), next(counter)
 
         # -- helpers
         def base_url(self):
@@ -427,11 +333,11 @@ def make_handler(lib, jobs, worker, settings):
                         self.wfile.write(block)
                         left -= len(block)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                log.debug("req#%s client left while sending %s", self._rid, path.name)
 
         def send_paced(self, song, job):
-            """Send the original while `job` runs: a small chunk every `pace_interval` seconds, so the app's
-            read timeout never fires, then the rest at full speed once the instrumental exists."""
+            """Send the original while `job` runs: a small chunk every `pace_interval` seconds, so the app's read
+            timeout and stall watchdog never fire, then the rest at full speed once the instrumental exists."""
             path = song.path
             size = path.stat().st_size
             chunk, interval = settings["pace_bytes"], settings["pace_interval"]
@@ -440,51 +346,68 @@ def make_handler(lib, jobs, worker, settings):
             self.send_header("Content-Type", CTYPES.get(path.suffix.lower(), "application/octet-stream"))
             self.send_header("Content-Length", str(size))
             self.end_headers()
-            sent = 0
+            sent, t0 = 0, time.time()
+            log.info("pace %s: %d bytes, job %s", song.rel, size, job.state if job else "none")
             try:
                 with open(path, "rb") as f:
                     while sent < size:
                         pacing = job is not None and not job.done.is_set() and time.time() < give_up and size - sent > chunk
-                        block = f.read(chunk if pacing else 1 << 18)
+                        if pacing:
+                            want = pace_amount(size, sent, job.progress, chunk)
+                            if want == 0:                       # held back at the end: nothing to send, wait for the job
+                                job.done.wait(interval)
+                                continue
+                            block = f.read(want)
+                        else:
+                            block = f.read(1 << 18)
                         self.wfile.write(block)
                         self.wfile.flush()
                         sent += len(block)
                         if pacing:
+                            log.debug("pace %s: %d/%d bytes (job %s %s%%)", song.rel, sent, size, job.state, job.progress)
                             job.done.wait(interval)
+                log.info("pace %s: sent %d bytes in %.1fs, job %s", song.rel, sent, time.time() - t0, job.state if job else "none")
             except (BrokenPipeError, ConnectionResetError):
-                log.info("client left during %s (the split goes on)", song.rel)
+                log.info("pace %s: client left after %d of %d bytes in %.1fs (the split goes on)", song.rel, sent, size, time.time() - t0)
 
         # -- routes
         def do_GET(self):
+            self.begin()
             u = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(u.query)
             parts = [urllib.parse.unquote(p) for p in u.path.strip("/").split("/")]
             try:
                 if u.path in ("/health", "/health/"):
-                    return self.send_json(200, {"ok": True, "version": VERSION, "songs": len(lib.songs)})
+                    return self.send_json(200, {"ok": True, "version": VERSION, "songs": cat.index.count(hidden=False)})
                 if u.path in ("/catalog.json", "/catalog"):
-                    base = self.base_url()
-                    return self.send_json(200, [catalog_entry(s, base, lib, settings["original_url"])
-                                                for s in sorted(lib.all(), key=lambda s: (s.singer, s.album, s.title))])
+                    return self.catalog()
                 if len(parts) == 3 and parts[0] == "song":
                     return self.song(parts[1], parts[2])
-                if u.path == "/api/status":
+                if u.path.startswith("/api/"):
                     if not self.authorized(query):
                         return self.fail(401, "bad or missing token")
-                    return self.send_json(200, self.status())
+                    if u.path == "/api/status":
+                        return self.send_json(200, self.status())
+                    if u.path == "/api/sources":
+                        return self.send_json(200, {"ok": True, "sources": mgr.status(check=True)})
+                    if u.path == "/api/search":
+                        q = query.get("q", [""])[0]
+                        base = self.base_url()
+                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in cat.search(q, int(query.get("limit", ["50"])[0]))]})
                 if u.path == "/":
                     return self.page()
                 self.fail(404, "not found")
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:                                # noqa: BLE001
-                log.exception("GET %s", self.path)
+                log.exception("req#%s GET %s", self._rid, self.path)
                 try:
                     self.fail(500, str(e))
                 except OSError:
                     pass
 
         def do_POST(self):
+            self.begin()
             u = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(u.query)
             n = int(self.headers.get("Content-Length") or 0)
@@ -493,24 +416,41 @@ def make_handler(lib, jobs, worker, settings):
             if not self.authorized(query):
                 return self.fail(401, "bad or missing token")
             if u.path == "/api/rescan":
-                return self.send_json(200, {"ok": True, "songs": lib.scan()})
+                names = query.get("source") or None
+                full = query.get("full", ["0"])[0] in ("1", "true")
+                res = mgr.scan(names, full=full, wait=query.get("wait", ["0"])[0] in ("1", "true"))
+                return self.send_json(200, {"ok": True, "started": names or list(mgr.sources), "full": full, "results": res})
+            if u.path == "/api/sources/check":
+                return self.send_json(200, {"ok": True, "sources": mgr.status(check=True)})
             if u.path == "/api/prefetch":
                 ids = [i for v in query.get("ids", []) for i in v.split(",") if i]
                 if query.get("all"):
-                    ids = [s.id for s in lib.all()]
+                    ids = [s.id for s in cat.all()]
                 limit = int(query.get("limit", ["0"])[0] or 0)
                 started = 0
                 for sid in ids:
-                    song = lib.get(sid)
-                    if song and not lib.ready_path(song) and jobs.ensure(song, priority=50):
+                    song = cat.get(sid)
+                    if song and not cat.ready_path(song) and jobs.ensure(song, priority=50):
                         started += 1
                         if limit and started >= limit:
                             break
                 return self.send_json(200, {"ok": True, "queued": started})
             self.fail(404, "not found")
 
+        def catalog(self):
+            base = self.base_url()
+            etag = '"%d-%s-%s"' % (cat.index.version, hash(base) & 0xffffffff, int(settings["original_url"]))
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            entries = [catalog_entry(s, base, settings["original_url"]) for s in cat.all()]
+            self.send_json(200, entries, {"ETag": etag})
+
         def song(self, sid, what):
-            song = lib.get(sid)
+            song = cat.get(sid)
             if not song:
                 return self.fail(404, "unknown song")
             if what == "main":
@@ -523,35 +463,44 @@ def make_handler(lib, jobs, worker, settings):
             if what == "lyric":
                 return self.send_file(song.lyric) if song.lyric else self.fail(404, "no lyrics")
             if what == "accompany":
-                path = lib.ready_path(song)
+                path = cat.ready_path(song)
                 if not path:
                     job = jobs.ensure(song, priority=5)
                     if job and job.done.wait(settings["accompany_wait_s"]):
-                        path = lib.ready_path(song)
+                        path = cat.ready_path(song)
                 if path:
                     return self.send_file(path)
                 job = jobs.jobs.get(song.id)
-                return self.fail(503 if job and job.state not in FINISHED else 404,
-                                 "instrumental not ready" if job and job.state not in FINISHED else "no instrumental (%s)" % (job.error if job else "not started"),
+                active = job and job.state not in FINISHED
+                return self.fail(503 if active else 404,
+                                 "instrumental not ready" if active else "no instrumental (%s)" % (job.error if job else "not started"),
                                  {"Retry-After": "10"})
             self.fail(404, "not found")
 
         def status(self):
-            cached = sum(1 for s in lib.all() if not s.instrumental_src and lib.cache_path(s).is_file())
-            return {"ok": True, "version": VERSION, "songs": len(lib.all()), "paired_instrumentals": sum(1 for s in lib.all() if s.instrumental_src),
-                    "cached": cached, "scanned_at": lib.scanned_at, "worker": worker.health(), "jobs": jobs.views()[:50]}
+            return {"ok": True, "version": VERSION, "songs": cat.index.count(hidden=False),
+                    "paired_instrumentals": cat.index.count(hidden=True), "cached": cat.cached_count(),
+                    "index_version": cat.index.version, "sources": mgr.status(), "worker": worker.health(),
+                    "jobs": jobs.views()[:50]}
 
         def page(self):
             st = self.status()
-            rows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s%%</td><td>%s</td></tr>" % tuple(
+            ck = mgr.check_all()
+            jrows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s%%</td><td>%s</td></tr>" % tuple(
                 html.escape(str(x)) for x in (j["singer"] + " - " + j["title"], j["state"], j["stage"], j["progress"], j["error"] or j["model_used"])) for j in st["jobs"])
+            srows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s</td><td>%s</td></tr>" % tuple(
+                html.escape(str(x)) for x in (s["name"], s["type"], "up" if ck[s["name"]]["ok"] else "DOWN", ck[s["name"]]["latency_ms"],
+                                              "%d songs%s" % (s["songs"], ", scanning" if s["scanning"] else ""), ck[s["name"]]["detail"] or s["error"])) for s in st["sources"])
             w = st["worker"]
             body = ("<!doctype html><meta charset=utf-8><title>Maidong service</title><style>body{font:14px sans-serif;margin:2em}td,th{padding:2px 10px;text-align:left}</style>"
-                    "<h2>Maidong on-demand service %s</h2><p>%d songs, %d with a standalone instrumental, %d cached. Worker: %s</p>"
-                    "<p>Catalog URL for the app: <code>%s/catalog.json</code></p><table><tr><th>Song<th>State<th>Stage<th>Progress<th>Detail</tr>%s</table>"
-                    % (VERSION, st["songs"], st["paired_instrumentals"], st["cached"],
-                       html.escape("%s, %s running, %s queued" % ("ok", w.get("running", "?"), w.get("counts", {}).get("queued", 0)) if w.get("ok") else "DOWN: " + str(w.get("error", ""))),
-                       html.escape(self.base_url()), rows)).encode("utf-8")
+                    "<h2>Maidong on-demand service %s</h2><p>%d songs, %d with a standalone instrumental, %d cached.</p>"
+                    "<p>Catalog URL for the app: <code>%s/catalog.json</code></p>"
+                    "<h3>Sources</h3><table><tr><th>Name<th>Type<th>Reachable<th>Latency<th>Library<th>Detail</tr>%s</table>"
+                    "<h3>Worker</h3><p>%s</p>"
+                    "<h3>Jobs</h3><table><tr><th>Song<th>State<th>Stage<th>Progress<th>Detail</tr>%s</table>"
+                    % (VERSION, st["songs"], st["paired_instrumentals"], st["cached"], html.escape(self.base_url()), srows,
+                       html.escape("ok, %s running, %s queued" % (w.get("running", "?"), w.get("counts", {}).get("queued", 0)) if w.get("ok") else "DOWN: " + str(w.get("error", ""))),
+                       jrows)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -564,9 +513,10 @@ def make_handler(lib, jobs, worker, settings):
 # ---------------------------------------------------------------- settings and main
 def load_settings(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--config", default=os.environ.get("SERVICE_CONFIG", ""), help="JSON file; keys are the option names below")
-    ap.add_argument("--music-dir", help="the music library (env MUSIC_DIR)")
+    ap.add_argument("--config", default=os.environ.get("SERVICE_CONFIG", ""), help="JSON file; keys are the option names below, plus sources: [...]")
+    ap.add_argument("--music-dir", help="the music library: a single local source (env MUSIC_DIR)")
     ap.add_argument("--cache-dir", help="where instrumentals are saved, e.g. next to the library (env CACHE_DIR)")
+    ap.add_argument("--data-dir", help="where the index database lives (env DATA_DIR, default ./data)")
     ap.add_argument("--worker-url", help="worker address(es), comma separated, tried in order: IP:port, hostname:port, Tailscale name (env WORKER_URL)")
     ap.add_argument("--worker-token", help="worker bearer token (env WORKER_TOKEN)")
     ap.add_argument("--host")
@@ -588,7 +538,9 @@ def load_settings(argv=None):
 
     s = {
         "music_dir": pick(args.music_dir, "MUSIC_DIR", "music_dir", ""),
+        "sources": cfg.get("sources", []),
         "cache_dir": pick(args.cache_dir, "CACHE_DIR", "cache_dir", ""),
+        "data_dir": pick(args.data_dir, "DATA_DIR", "data_dir", "data"),
         "worker_urls": pick(args.worker_url, "WORKER_URL", "worker_url", "127.0.0.1:8780", lambda v: v if isinstance(v, list) else str(v).split(",")),
         "worker_token": pick(args.worker_token, "WORKER_TOKEN", "worker_token", ""),
         "host": pick(args.host, "SERVICE_HOST", "host", "0.0.0.0"),
@@ -603,45 +555,66 @@ def load_settings(argv=None):
         "poll_s": pick(None, "POLL_S", "poll_s", 2.0, float),
         "retry_s": pick(None, "RETRY_S", "retry_s", 60.0, float),
         "job_timeout_s": pick(None, "JOB_TIMEOUT_S", "job_timeout_s", 7200, int),
-        "pace_bytes": pick(None, "PACE_BYTES", "pace_bytes", 1024, int),
+        "pace_bytes": pick(None, "PACE_BYTES", "pace_bytes", 16384, int),
         "pace_interval": pick(None, "PACE_INTERVAL", "pace_interval", 5.0, float),
         "pace_max_s": pick(None, "PACE_MAX_S", "pace_max_s", 3600, int),
         "accompany_wait_s": pick(None, "ACCOMPANY_WAIT_S", "accompany_wait_s", 20.0, float),
-        "rescan_minutes": pick(None, "RESCAN_MINUTES", "rescan_minutes", 30, float),
+        "scan_interval_s": pick(None, "SCAN_INTERVAL_S", "scan_interval_s", 300.0, float),
+        "full_scan_hours": pick(None, "FULL_SCAN_HOURS", "full_scan_hours", 24.0, float),
+        "pinyin_file": pick(None, "PINYIN_FILE", "pinyin_file", ""),
     }
-    if not s["music_dir"]:
-        ap.error("set --music-dir or MUSIC_DIR")
+    if not s["sources"]:
+        if not s["music_dir"]:
+            ap.error("set --music-dir / MUSIC_DIR, or give \"sources\" in the config file")
+        s["sources"] = [{"name": "local", "type": "local", "path": s["music_dir"]}]
     if not s["cache_dir"]:
-        s["cache_dir"] = str(Path(s["music_dir"]).resolve().parent / (Path(s["music_dir"]).resolve().name + "-instrumentals"))
+        first = next((Path(x["path"]).resolve() for x in s["sources"] if x.get("type") == "local"), None)
+        if first is None:
+            ap.error("set --cache-dir / CACHE_DIR")
+        s["cache_dir"] = str(first.parent / (first.name + "-instrumentals"))
     return s
 
 
+def make_sources(settings):
+    out = []
+    for c in settings["sources"]:
+        kind = c.get("type", "local")
+        if kind == "local":
+            out.append(LocalSource(c["name"], c["path"], exclude=[settings["cache_dir"]]))
+        else:
+            raise ValueError("source %r: type %r is not supported (yet)" % (c.get("name"), kind))
+    names = [s.name for s in out]
+    if len(set(names)) != len(names):
+        raise ValueError("source names must be unique: %s" % names)
+    return out
+
+
 def build(settings):
-    lib = Library(settings["music_dir"], settings["cache_dir"], settings["format"])
     Path(settings["cache_dir"]).mkdir(parents=True, exist_ok=True)
+    Path(settings["data_dir"]).mkdir(parents=True, exist_ok=True)
+    index = Index(Path(settings["data_dir"]) / "index.sqlite")
+    pin = Pinyin(settings["pinyin_file"] or None)
+    sources = make_sources(settings)
+    for s in sources:
+        s.bind(index, pin)
+    mgr = SourceManager(sources, index, settings["scan_interval_s"], settings["full_scan_hours"])
+    cat = Catalog(index, mgr.sources, settings["cache_dir"], settings["format"])
     worker = Worker(settings["worker_urls"], settings["worker_token"])
-    jobs = Jobs(lib, worker, settings)
-    return lib, jobs, worker
+    jobs = Jobs(cat, worker, settings)
+    return cat, jobs, worker, mgr
 
 
 def main(argv=None):
+    level = logsetup.setup()
     settings = load_settings(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    lib, jobs, worker = build(settings)
-    lib.scan()
-
-    def rescan_loop():
-        while settings["rescan_minutes"] > 0:
-            time.sleep(settings["rescan_minutes"] * 60)
-            try:
-                lib.scan()
-            except Exception:                                     # noqa: BLE001
-                log.exception("rescan failed")
-    threading.Thread(target=rescan_loop, daemon=True).start()
-    server = ThreadingHTTPServer((settings["host"], settings["port"]), make_handler(lib, jobs, worker, settings))
+    cat, jobs, worker, mgr = build(settings)
+    mgr.start()
+    server = ThreadingHTTPServer((settings["host"], settings["port"]), make_handler(cat, jobs, worker, mgr, settings))
     server.daemon_threads = True
-    log.info("service %s on %s:%d, library %s, cache %s, worker %s", VERSION, settings["host"], settings["port"],
-             settings["music_dir"], settings["cache_dir"], ",".join(worker.urls))
+    log.info("service %s on %s:%d, sources %s, cache %s, worker %s", VERSION, settings["host"], settings["port"],
+             ",".join(mgr.sources), settings["cache_dir"], ",".join(worker.urls))
+    if level is None:
+        print("service %s listening on %s:%d (logging is off: set SERVICE_LOG=1 or debug)" % (VERSION, settings["host"], settings["port"]), flush=True)
     if not settings["token"]:
         log.warning("SERVICE_TOKEN is not set: anyone on the network can queue jobs through /api/prefetch")
     try:

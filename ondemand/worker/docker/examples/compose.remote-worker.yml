@@ -13,5 +13,6 @@ services:
       WORKER_TOKEN: change-me
       MUSIC_DIR: /music
       CACHE_DIR: /cache
-    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache"]
+    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache", "service-data:/data"]
     ports: ["8080:8080"]
+volumes: {service-data: {}}

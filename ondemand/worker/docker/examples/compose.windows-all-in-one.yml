@@ -35,9 +35,11 @@ services:
     volumes:
       - "D:/Music:/music:ro"                           # your library, read only
       - "D:/Music-instrumentals:/cache"                # converted files, next to the library
+      - service-data:/data                             # the song index (small, can be rebuilt)
     ports: ["8080:8080"]
 
 volumes:
   worker-data: {}
+  service-data: {}
 # The worker image has a HEALTHCHECK, so service_healthy works without extra settings.
 # Windows firewall: allow inbound TCP 8080 on the private profile so the phone can connect.

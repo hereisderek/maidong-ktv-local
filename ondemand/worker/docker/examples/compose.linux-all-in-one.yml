@@ -14,6 +14,6 @@ services:
     restart: unless-stopped
     depends_on: {worker: {condition: service_healthy}}
     environment: {WORKER_URL: "http://worker:8780", WORKER_TOKEN: change-me, MUSIC_DIR: /music, CACHE_DIR: /cache}
-    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache"]
+    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache", "service-data:/data"]
     ports: ["8080:8080"]
-volumes: {worker-data: {}}
+volumes: {worker-data: {}, service-data: {}}

@@ -1,6 +1,6 @@
 # Compose examples
 
-Images: `ghcr.io/hereisderek/maidong-worker:{cpu,cuda,openvino}`, built by the GitHub Action on every
+Images: `ghcr.io/hereisderek/maidong-worker:{cpu,cuda,openvino}` and `maidong-service`, built by the GitHub Action on every
 change to `ondemand/worker/`. Each file also has a `build:` block when you would rather build locally
 (`docker compose up -d --build`). Change `WORKER_TOKEN` in every file.
 
@@ -13,5 +13,4 @@ change to `ondemand/worker/`. Each file also has a `build:` block when you would
 | `compose.linux-all-in-one.yml` | service and worker on one Linux host, CPU |
 | `compose.remote-worker.yml` | service on an always-on box, worker on another machine |
 
-The catalog `service` is not written yet (`ondemand/service/`); the files that include it will not start
-until it exists. The worker-only files work now.
+The catalog service image is `ghcr.io/hereisderek/maidong-service:latest` (source `ondemand/service`, built by the same Action).

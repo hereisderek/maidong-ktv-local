@@ -7,8 +7,7 @@
 #   4. In the app's "network library" setting use  http://<this PC's LAN IP>:8080/catalog.json
 #
 # No GPU? Replace the worker image tag with :cpu and delete its `deploy:` block.
-# The `service` is the on-demand catalog service from ondemand/README.md. It is NOT BUILT YET:
-# until ondemand/service/ exists, run the worker alone (compose.nvidia.yml) and drive it with curl.
+# The `service` is ondemand/service (see its README).
 name: maidong
 services:
   worker:
@@ -25,7 +24,7 @@ services:
           devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
 
   service:
-    build: {context: ../../../service}                 # to be added under ondemand/service/
+    image: ghcr.io/hereisderek/maidong-service:latest   # or build: {context: ../../../service}
     restart: unless-stopped
     depends_on: {worker: {condition: service_healthy}}
     environment:

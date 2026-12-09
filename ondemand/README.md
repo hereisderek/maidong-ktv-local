@@ -16,7 +16,7 @@ Android TV app --(network catalog URL)--> LXC service  --push file + job-->  wor
 | Folder | Status | What |
 |---|---|---|
 | `worker/` | built, tested with a fake backend | HTTP worker that runs the split on a Mac, or on Linux/an LXC (CPU or NVIDIA). See its README. |
-| `service/` | not started | Runs on an LXC: serves `catalog.json`, the original files, lyrics and the cached instrumentals; sends jobs to the worker; shows status. |
+| `service/` | built, tested against a real worker (fake backend); not tried with the app | Serves `catalog.json`, the songs, lyrics and cached instrumentals; sends jobs to the worker; paces the main download; shows status. See its README. |
 
 ## Worker placement
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Maidong on-demand vocal-split worker (runs on the Mac).
+"""Maidong on-demand vocal-split worker (Mac, Linux or an LXC; CPU, CUDA or Apple MPS).
 
 The LXC service uploads an audio file to this HTTP service, polls the job for
 progress, then downloads the instrumental. Standard library only; the only
@@ -21,6 +21,7 @@ when a token is configured):
 from __future__ import annotations
 
 import argparse
+import glob
 import heapq
 import hmac
 import itertools
@@ -38,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 log = logging.getLogger("worker")
 
 ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
@@ -103,11 +104,48 @@ def probe_duration(path):
     return value
 
 
+# ------------------------------------------------------------------- runtime
+
+DEVICES = ("auto", "cpu", "cuda", "mps")
+ROFORMER = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+# Default audio-separator model per device: the Roformer is the best but far too slow on a CPU.
+DEFAULT_MODELS = {"cpu": "UVR-MDX-NET-Inst_HQ_3.onnx", "cuda": ROFORMER, "mps": ROFORMER}
+# First guess of seconds of work per second of audio, before real jobs refine it.
+INITIAL_RTF = {"cpu": 2.0, "cuda": 0.3, "mps": 0.5}
+
+
+def detect_device(system=None, machine=None, nvidia=None):
+    """auto: mps on Apple Silicon, cuda when an NVIDIA device node or nvidia-smi is
+    visible (an LXC needs the /dev/nvidia* nodes passed in), else cpu."""
+    system = system or sys.platform
+    machine = machine or platform.machine()
+    if system == "darwin":
+        return "mps" if machine == "arm64" else "cpu"
+    if nvidia is None:
+        nvidia = bool(glob.glob("/dev/nvidia[0-9]*")) or shutil.which("nvidia-smi") is not None
+    return "cuda" if nvidia and system.startswith("linux") else "cpu"
+
+
+def resolve_device(requested):
+    return detect_device() if requested in ("", "auto", None) else requested
+
+
+def apply_runtime(device, threads):
+    """Environment for the backends (in-process audio-separator and demucs children).
+    threads=0 leaves the libraries on their default (all cores)."""
+    if device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""          # never grab a GPU the user did not ask for
+    if threads > 0:
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            os.environ[var] = str(threads)
+
+
 # ------------------------------------------------------------------ backends
 
 class Backend:
     name = "base"
     model = ""
+    device = "cpu"
     reports_progress = False   # True: separate() calls report(frac) itself
 
     def prepare(self):
@@ -149,9 +187,10 @@ class AudioSeparatorBackend(Backend):
     name = "audio-separator"
     reports_progress = False
 
-    def __init__(self, model, model_dir):
+    def __init__(self, model, model_dir, device):
         self.model = model
         self.model_dir = model_dir
+        self.device = device
         self._sep = None
         self._outdir = None
 
@@ -211,7 +250,7 @@ class DemucsBackend(Backend):
 # ------------------------------------------------------------------- manager
 
 class Manager:
-    def __init__(self, data_dir, backend, retain_hours=24.0):
+    def __init__(self, data_dir, backend, retain_hours=24.0, rtf0=None):
         self.dir = Path(data_dir)
         self.jobs_dir = self.dir / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -223,6 +262,7 @@ class Manager:
         self.heap = []
         self.seq = itertools.count(1)
         self.cancels = {}
+        self.rtf0 = rtf0 if rtf0 is not None else INITIAL_RTF.get(backend.device, 0.5)
         self.rtf = self._load_rtf()          # seconds of work per second of audio
         self._load_jobs()
         threading.Thread(target=self._worker_loop, daemon=True, name="worker").start()
@@ -243,7 +283,7 @@ class Manager:
         try:
             return float(json.loads((self.dir / "stats.json").read_text())["rtf"])
         except Exception:
-            return 0.5
+            return self.rtf0
 
     def _save_rtf(self):
         (self.dir / "stats.json").write_text(json.dumps({"rtf": self.rtf}))
@@ -345,7 +385,7 @@ class Manager:
             counts = {}
             for j in self.jobs.values():
                 counts[j["state"]] = counts.get(j["state"], 0) + 1
-            return {"ok": True, "version": VERSION, "backend": self.backend.name, "model": self.backend.model,
+            return {"ok": True, "version": VERSION, "backend": self.backend.name, "model": self.backend.model, "device": self.backend.device,
                     "rtf": round(self.rtf, 3), "counts": counts, "busy": any(j["state"] in ACTIVE for j in self.jobs.values())}
 
     def view(self, job):
@@ -672,26 +712,27 @@ def make_handler(manager, token, max_bytes):
 
 # ---------------------------------------------------------------------- main
 
-def default_device():
-    return "mps" if sys.platform == "darwin" and platform.machine() == "arm64" else "cpu"
-
-
-def build_backend(args):
+def build_backend(args, device):
     if args.backend == "fake":
         return FakeBackend(delay=args.fake_delay)
     if args.backend == "demucs":
-        return DemucsBackend(args.model, args.device or default_device())
-    return AudioSeparatorBackend(args.model, Path(args.data_dir) / "models")
+        return DemucsBackend(args.model, device)
+    return AudioSeparatorBackend(args.model or DEFAULT_MODELS[device], Path(args.data_dir) / "models", device)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", default=os.environ.get("WORKER_HOST", "0.0.0.0"))
+    ap.add_argument("--host", default=os.environ.get("WORKER_HOST", "0.0.0.0"),
+                    help="listen address; use 127.0.0.1 when the server runs on the same machine")
     ap.add_argument("--port", type=int, default=int(os.environ.get("WORKER_PORT", "8780")))
     ap.add_argument("--data-dir", default=os.environ.get("WORKER_DATA", "data"))
     ap.add_argument("--backend", choices=["audio-separator", "demucs", "fake"], default=os.environ.get("WORKER_BACKEND", "audio-separator"))
-    ap.add_argument("--model", default=os.environ.get("WORKER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"))
-    ap.add_argument("--device", default=os.environ.get("WORKER_DEVICE", ""), help="demucs only: mps, cpu, cuda")
+    ap.add_argument("--model", default=os.environ.get("WORKER_MODEL", ""),
+                    help="audio-separator model file or demucs model name (default depends on backend and device)")
+    ap.add_argument("--device", choices=DEVICES, default=os.environ.get("WORKER_DEVICE", "auto"),
+                    help="auto picks mps on Apple Silicon, cuda if an NVIDIA device is visible, else cpu")
+    ap.add_argument("--threads", type=int, default=int(os.environ.get("WORKER_THREADS", "0")),
+                    help="limit CPU threads (0 = library default, all cores); set it when sharing a machine")
     ap.add_argument("--token", default=os.environ.get("WORKER_TOKEN", ""), help="require this bearer token (recommended)")
     ap.add_argument("--max-upload-mb", type=int, default=500)
     ap.add_argument("--retain-hours", type=float, default=24.0, help="keep finished jobs this long")
@@ -702,11 +743,16 @@ def main(argv=None):
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             sys.exit("%s not found on PATH" % tool)
-    manager = Manager(args.data_dir, build_backend(args), args.retain_hours)
+    device = resolve_device(args.device)
+    apply_runtime(device, args.threads)
+    manager = Manager(args.data_dir, build_backend(args, device), args.retain_hours)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(manager, args.token, args.max_upload_mb << 20))
     server.daemon_threads = True
-    log.info("worker %s on %s:%d backend=%s model=%s auth=%s", VERSION, args.host, args.port,
-             manager.backend.name, manager.backend.model, "token" if args.token else "NONE")
+    log.info("worker %s on %s:%d backend=%s model=%s device=%s threads=%s auth=%s", VERSION, args.host, args.port,
+             manager.backend.name, manager.backend.model, device, args.threads or "default",
+             "token" if args.token else "NONE")
+    if not args.token and args.host not in ("127.0.0.1", "localhost"):
+        log.warning("no token set and listening on %s: anyone on the network can queue jobs", args.host)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

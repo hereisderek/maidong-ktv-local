@@ -2,7 +2,9 @@
 
     python3 -m unittest -v test_worker
 """
+import argparse
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -82,6 +84,7 @@ class WorkerTest(unittest.TestCase):
         code, data = Client(self.c.base, token="").json("GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["backend"], "fake")
+        self.assertEqual(data["device"], "cpu")
         self.assertEqual(Client(self.c.base, token="").call("GET", "/jobs")[0], 401)
         self.assertEqual(Client(self.c.base, token="wrong").call("GET", "/jobs")[0], 401)
 
@@ -217,6 +220,50 @@ class RestartTest(unittest.TestCase):
             m2 = worker.Manager(Path(tmp) / "data", worker.FakeBackend())
             self.assertEqual(m2.get("keep1")["state"], "done")
             self.assertTrue(m2.result_file("keep1", "instrumental").exists())
+
+
+class DeviceTest(unittest.TestCase):
+    def test_detect_device(self):
+        self.assertEqual(worker.detect_device("darwin", "arm64"), "mps")
+        self.assertEqual(worker.detect_device("darwin", "x86_64"), "cpu")
+        self.assertEqual(worker.detect_device("linux", "x86_64", nvidia=True), "cuda")
+        self.assertEqual(worker.detect_device("linux", "aarch64", nvidia=False), "cpu")
+        self.assertEqual(worker.resolve_device("cpu"), "cpu")
+        self.assertEqual(worker.resolve_device("cuda"), "cuda")
+
+    def test_backend_defaults_follow_device(self):
+        def ns(**kw):
+            base = dict(backend="audio-separator", model="", data_dir="/tmp/x", fake_delay=0)
+            base.update(kw)
+            return argparse.Namespace(**base)
+        cpu = worker.build_backend(ns(), "cpu")
+        self.assertEqual((cpu.model, cpu.device), (worker.DEFAULT_MODELS["cpu"], "cpu"))
+        gpu = worker.build_backend(ns(), "cuda")
+        self.assertEqual(gpu.model, worker.ROFORMER)
+        self.assertEqual(worker.build_backend(ns(model="custom.ckpt"), "cpu").model, "custom.ckpt")
+        dem = worker.build_backend(ns(backend="demucs"), "cuda")
+        self.assertEqual((dem.model, dem.device), ("htdemucs", "cuda"))       # not the audio-separator default
+
+    def test_initial_estimate_depends_on_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpu = worker.AudioSeparatorBackend("m", Path(tmp), "cpu")
+            self.assertEqual(worker.Manager(Path(tmp) / "a", cpu).rtf, worker.INITIAL_RTF["cpu"])
+            gpu = worker.AudioSeparatorBackend("m", Path(tmp), "cuda")
+            self.assertEqual(worker.Manager(Path(tmp) / "b", gpu).rtf, worker.INITIAL_RTF["cuda"])
+
+    def test_apply_runtime(self):
+        keys = ("CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            worker.apply_runtime("cpu", 3)
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "")
+            self.assertEqual((os.environ["OMP_NUM_THREADS"], os.environ["MKL_NUM_THREADS"]), ("3", "3"))
+            os.environ.pop("CUDA_VISIBLE_DEVICES")
+            worker.apply_runtime("cuda", 0)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", os.environ)       # a GPU run must not hide the GPU
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
 
 
 if __name__ == "__main__":

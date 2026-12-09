@@ -5,7 +5,7 @@ vocals off the original and serve the instrumental to the Maidong KTV Android
 app, caching the result so each song is converted once.
 
 ```
-Android TV app --(network catalog URL)--> LXC service  --push file + job-->  Mac worker
+Android TV app --(network catalog URL)--> LXC service  --push file + job-->  worker
   tap song = download                      catalog.json                       HTTP, stdlib Python
                                            song files, lyrics (.lrc)          audio-separator / demucs
                                            cache folder next to the library   progress + status page
@@ -15,8 +15,15 @@ Android TV app --(network catalog URL)--> LXC service  --push file + job-->  Mac
 
 | Folder | Status | What |
 |---|---|---|
-| `mac-worker/` | built, tested with a fake backend | HTTP worker on the Mac that runs the split. See its README. |
+| `worker/` | built, tested with a fake backend | HTTP worker that runs the split on a Mac, or on Linux/an LXC (CPU or NVIDIA). See its README. |
 | `service/` | not started | Runs on an LXC: serves `catalog.json`, the original files, lyrics and the cached instrumentals; sends jobs to the worker; shows status. |
+
+## Worker placement
+
+For now the worker runs in the same LXC as the server, on CPU (or a GPU if one is
+passed through): `worker/install-linux.sh`. The server needs one setting, the
+worker address as `ip:port` (`127.0.0.1:8780`) plus the token. Moving the worker to
+another machine (the Mac, a GPU box) later is only a change to that address.
 
 ## How the app is wired in (no APK change)
 

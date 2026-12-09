@@ -1,0 +1,11 @@
+# Worker next to the catalog service on one host, the worker reachable only by the service.
+services:
+  worker:
+    image: maidong-worker:cpu
+    restart: unless-stopped
+    environment: {WORKER_TOKEN: change-me, WORKER_RESERVE_CORES: "1"}
+    volumes: ["worker-data:/data"]
+    expose: ["8780"]                    # no published port
+  # service:                            # the LXC catalog service (not built yet) would set:
+  #   environment: {WORKER_URL: "http://worker:8780", WORKER_TOKEN: change-me}
+volumes: {worker-data: {}}

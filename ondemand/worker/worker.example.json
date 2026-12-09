@@ -1,0 +1,53 @@
+{
+  "host": "127.0.0.1",
+  "port": 8780,
+  "data_dir": "/var/lib/maidong-worker",
+  "model_dir": "/var/lib/maidong-worker/models",
+  "parallel": "auto",
+  "cpu_threads": 0,
+  "reserve_cores": 0,
+  "reserve_mem_mb": 768,
+  "gpu_slots": 1,
+  "idle_unload_s": 300,
+  "default_model": "mdx-hq",
+  "auto_order": ["mdx-hq-igpu", "mdx-hq"],
+  "models": {
+    "mdx-hq": {
+      "backend": "audio-separator",
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "device": "cpu",
+      "python": "/opt/maidong-worker/venv-ort/bin/python"
+    },
+    "karaoke": {
+      "backend": "audio-separator",
+      "model": "UVR_MDXNET_KARA_2.onnx",
+      "device": "cpu",
+      "python": "/opt/maidong-worker/venv-ort/bin/python"
+    },
+    "demucs": {
+      "backend": "demucs",
+      "model": "htdemucs",
+      "device": "cpu",
+      "python": "/opt/maidong-worker/venv-ort/bin/python"
+    },
+    "mdx-hq-ov": {
+      "backend": "audio-separator",
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "device": "openvino-cpu",
+      "python": "/opt/maidong-worker/venv-ov/bin/python"
+    },
+    "mdx-hq-igpu": {
+      "backend": "audio-separator",
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "device": "openvino-gpu",
+      "python": "/opt/maidong-worker/venv-ov/bin/python"
+    },
+    "roformer-cuda": {
+      "backend": "audio-separator",
+      "model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+      "device": "cuda",
+      "gpu_id": 0,
+      "python": "/opt/maidong-worker/venv-cuda/bin/python"
+    }
+  }
+}

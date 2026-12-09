@@ -1,0 +1,8 @@
+__pycache__
+*.pyc
+test_worker.py
+data
+deploy
+README*.md
+install-*
+run.sh

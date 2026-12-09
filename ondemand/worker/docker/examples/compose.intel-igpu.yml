@@ -1,0 +1,12 @@
+# Intel CPU with an iGPU (N100, Core): the ONNX models run on the iGPU through OpenVINO. Linux host.
+services:
+  worker:
+    image: maidong-worker:openvino
+    build: {context: ../.., target: openvino}
+    restart: unless-stopped
+    ports: ["8780:8780"]
+    environment: {WORKER_TOKEN: change-me}
+    devices: ["/dev/dri:/dev/dri"]
+    group_add: ["video", "render"]     # or the numeric gid of /dev/dri/renderD128 on the host
+    volumes: ["worker-data:/data"]
+volumes: {worker-data: {}}

@@ -6,11 +6,13 @@ After=network.target
 # Paths and user are filled in by install-linux.sh (defaults shown).
 User=maidong-worker
 EnvironmentFile=/etc/maidong-worker.env
-ExecStart=/opt/maidong-worker/venv/bin/python /opt/maidong-worker/worker.py --host ${WORKER_HOST} --port ${WORKER_PORT} --data-dir /var/lib/maidong-worker
+ExecStart=/opt/maidong-worker/venv-ort/bin/python /opt/maidong-worker/worker.py --config /etc/maidong-worker.json --data-dir /var/lib/maidong-worker
 # Splitting is heavy: stay behind the server that shares this machine.
 Nice=10
 Restart=on-failure
 RestartSec=5
+# Runners are child processes; stop them all with the service.
+KillMode=control-group
 
 [Install]
 WantedBy=multi-user.target

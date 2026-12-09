@@ -1,0 +1,14 @@
+# Any Linux box, NAS or LXC with Docker, CPU only.   docker compose -f compose.cpu.yml up -d
+services:
+  worker:
+    image: maidong-worker:cpu
+    build: {context: ../.., target: cpu}
+    restart: unless-stopped
+    ports: ["8780:8780"]
+    environment:
+      WORKER_TOKEN: change-me
+      WORKER_RESERVE_CORES: "1"        # leave one core for the rest of the machine
+    volumes: ["worker-data:/data"]     # models (about 1 GB after the first jobs) and finished jobs
+    mem_limit: 6g                      # a model takes 1 to 2 GB; each parallel job adds that again
+    cpus: 3
+volumes: {worker-data: {}}

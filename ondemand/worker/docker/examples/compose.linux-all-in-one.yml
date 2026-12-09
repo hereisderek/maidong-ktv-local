@@ -1,0 +1,20 @@
+# Catalog service and worker on one Linux host (server, NAS, LXC with Docker), CPU only.
+# For an NVIDIA GPU use the worker block from compose.nvidia.yml; for an Intel iGPU use compose.intel-igpu.yml.
+# The service is not built yet (see compose.windows-all-in-one.yml).
+name: maidong
+services:
+  worker:
+    image: ghcr.io/hereisderek/maidong-worker:cpu
+    restart: unless-stopped
+    environment: {WORKER_TOKEN: change-me, WORKER_RESERVE_CORES: "1"}
+    volumes: ["worker-data:/data"]
+    expose: ["8780"]
+    mem_limit: 6g
+  service:
+    build: {context: ../../../service}
+    restart: unless-stopped
+    depends_on: {worker: {condition: service_healthy}}
+    environment: {WORKER_URL: "http://worker:8780", WORKER_TOKEN: change-me, MUSIC_DIR: /music, CACHE_DIR: /cache}
+    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache"]
+    ports: ["8080:8080"]
+volumes: {worker-data: {}}

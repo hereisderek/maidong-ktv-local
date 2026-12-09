@@ -145,7 +145,7 @@ environment variables: `WORKER_TOKEN`, `WORKER_PORT`, `WORKER_PARALLEL` (`auto` 
 `WORKER_RESERVE_CORES`, `WORKER_CPU_THREADS`, `WORKER_RESERVE_MEM_MB`, `WORKER_RESERVE_VRAM_MB`,
 `WORKER_IDLE_UNLOAD_S`, `WORKER_RETAIN_HOURS`.
 
-Examples (compose files in `docker/examples/`):
+Images are published as `ghcr.io/hereisderek/maidong-worker:{cpu,cuda,openvino}` by `.github/workflows/ondemand-worker-docker.yml`. Examples (compose files in `docker/examples/`, see its README):
 
 | Setup | Command | Notes |
 |---|---|---|
@@ -154,7 +154,7 @@ Examples (compose files in `docker/examples/`):
 | Windows PC with an NVIDIA GPU | same command in PowerShell with Docker Desktop (WSL2 backend) | The GPU is visible in WSL2 with a current driver. The native install (`install-windows.ps1`) avoids the VM and is the lighter choice. |
 | Intel N100 or Core mini PC | `docker run -d --device /dev/dri --group-add video --group-add render -p 8780:8780 -e WORKER_TOKEN=x -v worker-data:/data maidong-worker:openvino` | MDX models only. Use `--device /dev/dri/renderD129` to pick an SR-IOV function. |
 | Mac (Apple Silicon) | `docker run ... maidong-worker:cpu` | Runs CPU in a Linux VM with no MPS. Run `worker.py` natively for the M-series GPU. |
-| Next to the catalog service | `docker/examples/compose.with-server.yml` | Same compose network, no published port. |
+| Next to the catalog service (Windows: `compose.windows-all-in-one.yml`) | `docker/examples/compose.linux-all-in-one.yml` | Same compose network, no published port. |
 
 None of the three images has been built or run yet (no Docker host was available). The `cuda` image uses NVIDIA's cuDNN runtime base because `onnxruntime-gpu`
 needs those libraries; the `openvino` image installs `onnxruntime-openvino` over `onnxruntime`.

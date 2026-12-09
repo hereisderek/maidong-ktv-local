@@ -1,7 +1,7 @@
 # Any Linux box, NAS or LXC with Docker, CPU only.   docker compose -f compose.cpu.yml up -d
 services:
   worker:
-    image: maidong-worker:cpu
+    image: ghcr.io/hereisderek/maidong-worker:cpu
     build: {context: ../.., target: cpu}
     restart: unless-stopped
     ports: ["8780:8780"]

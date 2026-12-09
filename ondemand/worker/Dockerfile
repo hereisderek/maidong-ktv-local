@@ -11,8 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 RUN python -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONUTF8=1
 # torch, torchvision and torchaudio must come from the same index
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio \
- && pip install --no-cache-dir "audio-separator[cpu]" demucs audioread
+# gcc only for the pip step: the demucs dependency diffq has no wheel and compiles
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio \
+ && pip install --no-cache-dir "audio-separator[cpu]" demucs audioread \
+ && apt-get purge -y gcc libc6-dev && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 COPY worker.py bench.py sdr.py /app/
 COPY docker/worker.docker.json /app/worker.docker.json
 COPY docker/entrypoint.sh /app/entrypoint.sh
@@ -29,8 +32,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
  && rm -rf /var/lib/apt/lists/*
 RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONUTF8=1 NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio \
- && pip install --no-cache-dir "audio-separator[gpu]" demucs audioread
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev python3-dev \
+ && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio \
+ && pip install --no-cache-dir "audio-separator[gpu]" demucs audioread \
+ && apt-get purge -y gcc libc6-dev python3-dev && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 COPY worker.py bench.py sdr.py /app/
 COPY docker/worker.docker.json /app/worker.docker.json
 COPY docker/entrypoint.sh /app/entrypoint.sh
@@ -47,9 +52,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
  && rm -rf /var/lib/apt/lists/*
 RUN python -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONUTF8=1
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio \
  && pip install --no-cache-dir "audio-separator[cpu]" demucs audioread \
- && pip uninstall -y onnxruntime && pip install --no-cache-dir onnxruntime-openvino
+ && pip uninstall -y onnxruntime && pip install --no-cache-dir onnxruntime-openvino \
+ && apt-get purge -y gcc libc6-dev && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 COPY worker.py bench.py sdr.py /app/
 COPY docker/worker.docker.json /app/worker.docker.json
 COPY docker/entrypoint.sh /app/entrypoint.sh

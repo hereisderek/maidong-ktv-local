@@ -1,7 +1,7 @@
 # Intel CPU with an iGPU (N100, Core): the ONNX models run on the iGPU through OpenVINO. Linux host.
 services:
   worker:
-    image: maidong-worker:openvino
+    image: ghcr.io/hereisderek/maidong-worker:openvino
     build: {context: ../.., target: openvino}
     restart: unless-stopped
     ports: ["8780:8780"]

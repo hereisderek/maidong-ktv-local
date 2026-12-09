@@ -205,6 +205,21 @@ official instrumental of the same clip as `--reference`, **SI-SDR** quality in d
 (`sdr.py` aligns the two first). CPU profiles are also run 2 and 4 jobs at a time to
 find the best parallelism. `tuning.json` is read by the worker.
 
+### Measured: Intel N100 (4 cores), 40 s clip, CPU only
+
+rtf = seconds of work per second of audio (lower is faster). SI-SDR against the official instrumental.
+
+| Profile | rtf, 4 threads | Peak RAM | SI-SDR | Best parallelism (throughput) |
+|---|---|---|---|---|
+| `UVR_MDXNET_KARA_2` (onnxruntime) | 1.43 | 2.2 GB | 10.9 dB | 2 jobs x 2 threads (1.18x realtime) |
+| `UVR-MDX-NET-Inst_HQ_3` (onnxruntime) | 2.34 | 3.0 GB | 12.4 dB | 2 jobs x 2 threads (0.73x) |
+| `UVR-MDX-NET-Inst_HQ_3` (OpenVINO CPU) | 2.39 | 2.9 GB | 12.4 dB | no gain over onnxruntime |
+| `htdemucs` | 2.21 | 1.1 GB | 12.0 dB | 4 jobs x 1 thread (0.62x) |
+
+A 4-minute song takes about 9 minutes with HQ_3 or 6 minutes with KARA_2 on this CPU, so a queued
+song needs a few songs of lead time. OpenVINO on the CPU gives nothing over onnxruntime; the Intel
+iGPU and Roformer on CPU were not measured. Two jobs at once give 1.4 to 1.7x the throughput of one.
+
 ## Tests
 
 ```bash

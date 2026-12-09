@@ -11,14 +11,14 @@ import time
 log = logging.getLogger("service.index")
 
 SONG_COLS = ("id", "source", "rel", "dir", "title", "singer", "album", "track", "year", "duration", "size", "mtime",
-             "lyric", "instr", "is_instr", "hidden", "tags", "language", "pinyin", "pinyin_full", "added")
+             "lyric", "instr", "is_instr", "hidden", "tags", "language", "pinyin", "pinyin_full", "added", "ref")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS songs(
   id TEXT PRIMARY KEY, source TEXT NOT NULL, rel TEXT NOT NULL, dir TEXT NOT NULL,
   title TEXT, singer TEXT, album TEXT, track INTEGER, year INTEGER, duration REAL,
   size INTEGER, mtime REAL, lyric TEXT, instr TEXT, is_instr INTEGER DEFAULT 0, hidden INTEGER DEFAULT 0,
-  tags INTEGER DEFAULT 0, language TEXT, pinyin TEXT, pinyin_full TEXT, added REAL);
+  tags INTEGER DEFAULT 0, language TEXT, pinyin TEXT, pinyin_full TEXT, added REAL, ref TEXT);
 CREATE INDEX IF NOT EXISTS songs_dir ON songs(source, dir);
 CREATE INDEX IF NOT EXISTS songs_tags ON songs(source, tags);
 CREATE TABLE IF NOT EXISTS dirs(source TEXT, path TEXT, mtime REAL, PRIMARY KEY(source, path));
@@ -37,6 +37,8 @@ class Index:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
+        if "ref" not in [r["name"] for r in self.db.execute("PRAGMA table_info(songs)")]:      # index made by v0.2
+            self.db.execute("ALTER TABLE songs ADD COLUMN ref TEXT")
         row = self.db.execute("SELECT v FROM meta WHERE k='version'").fetchone()
         self.version = int(row["v"]) if row else 0
         log.info("index %s: %d songs, version %d", self.path, self.count(), self.version)
@@ -49,6 +51,15 @@ class Index:
         with self.lock:
             self.version += 1
             self.db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('version',?)", (str(self.version),))
+
+    def get_meta(self, key, default=None):
+        with self.lock:
+            row = self.db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+        return row["v"] if row else default
+
+    def set_meta(self, key, value):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (key, value))
 
     # -- songs
     def get(self, sid):

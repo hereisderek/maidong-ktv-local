@@ -34,8 +34,10 @@ from catalog import Catalog
 from index import Index
 from pinyin import Pinyin
 from sources import LocalSource, SourceManager, VIDEO_EXT
+from subsonic import SubsonicSource
+from workers import PriorityGate, Worker, WorkerError, WorkerPool
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 log = logging.getLogger("service")
 
 CTYPES = {".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav",
@@ -43,95 +45,14 @@ CTYPES = {".flac": "audio/flac", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aa
 FINISHED = ("done", "failed")
 
 
-# ---------------------------------------------------------------- worker client
-class WorkerError(Exception):
-    pass
-
-
-class Worker:
-    """HTTP client for ondemand/worker. `urls` are tried in order (IP, hostname, Tailscale); the first that
-    answers /health is used and remembered for a while."""
-
-    def __init__(self, urls, token="", timeout=15.0):
-        self.urls = [u.strip().rstrip("/") for u in urls if u.strip()]
-        self.urls = [u if "://" in u else "http://" + u for u in self.urls]
-        self.token, self.timeout = token, timeout
-        self.current, self.checked = None, 0.0
-        self.lock = threading.Lock()
-
-    def _conn(self, base, timeout=None):
-        u = urllib.parse.urlsplit(base)
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        return cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout or self.timeout)
-
-    def _headers(self, extra=None):
-        h = {"Authorization": "Bearer " + self.token} if self.token else {}
-        h.update(extra or {})
-        return h
-
-    def resolve(self, force=False):
-        with self.lock:
-            if self.current and not force and time.time() - self.checked < 30:
-                return self.current
-            for base in self.urls:
-                try:
-                    c = self._conn(base, 4)
-                    c.request("GET", "/health")
-                    r = c.getresponse()
-                    r.read()
-                    c.close()
-                    if r.status == 200:
-                        self.current, self.checked = base, time.time()
-                        return base
-                except (OSError, http.client.HTTPException):
-                    continue
-            self.current = None
-            raise WorkerError("no worker answered at %s" % ", ".join(self.urls))
-
-    def request(self, method, path, body=None, headers=None, stream_to=None):
-        """JSON request (or a download into `stream_to`). Re-resolves the address once on a connection error."""
-        last = None
-        for attempt in (0, 1):
-            base = self.resolve(force=bool(attempt))
-            try:
-                c = self._conn(base)
-                c.request(method, path, body=body, headers=self._headers(headers))
-                r = c.getresponse()
-                if stream_to is not None and r.status == 200:
-                    with open(stream_to, "wb") as f:
-                        while True:
-                            block = r.read(1 << 20)
-                            if not block:
-                                break
-                            f.write(block)
-                    c.close()
-                    return 200, {}
-                data = r.read()
-                c.close()
-                try:
-                    return r.status, json.loads(data) if data else {}
-                except ValueError:
-                    return r.status, {"error": data[:200].decode("utf-8", "replace")}
-            except (OSError, http.client.HTTPException) as e:
-                last = e
-                with self.lock:
-                    self.current = None
-        raise WorkerError("worker request failed: %s" % last)
-
-    def health(self):
-        try:
-            return self.request("GET", "/health")[1]
-        except WorkerError as e:
-            return {"ok": False, "error": str(e)}
-
-
 # ---------------------------------------------------------------- jobs
 class Job:
     def __init__(self, song, priority):
         self.song, self.priority = song, priority
         self.state, self.stage, self.progress, self.eta_s = "queued", "Waiting", 0, None
-        self.error, self.model_used = "", ""
+        self.error, self.model_used, self.worker = "", "", ""
         self.started, self.updated = time.time(), time.time()
+        self.eta0 = None                                         # estimate made when the job started (seconds)
         self.done = threading.Event()
 
     def set(self, **kw):
@@ -142,18 +63,32 @@ class Job:
     def view(self):
         return {"id": self.song.id, "title": self.song.title, "singer": self.song.singer, "state": self.state,
                 "stage": self.stage, "progress": self.progress, "eta_s": self.eta_s, "error": self.error,
-                "model_used": self.model_used, "priority": self.priority, "age_s": round(time.time() - self.started)}
+                "model_used": self.model_used, "worker": self.worker, "priority": self.priority, "age_s": round(time.time() - self.started)}
+
+
+def hold_progress(job, mode, now=None):
+    """How far the app's download bar should be, 0-99, while the split runs.
+      pace  the worker's reported progress (what has really been converted)
+      eta   the share of the estimated total time that has passed, estimated from the worker's measured speed
+            (rtf per model) and the queue ahead; smoother than pace, and never ahead of 95%
+    """
+    now = now or time.time()
+    if mode == "eta":
+        total = (job.updated - job.started) + job.eta_s if job.eta_s is not None else job.eta0
+        if total and total > 0:
+            return int(max(job.progress, min(95, 100 * (now - job.started) / total)))
+    return job.progress
 
 
 class Jobs:
-    """One job per song at a time. A thread per job pushes the file to the worker, follows its progress and
+    """One job per song at a time. A thread per job pushes the file to the best worker, follows its progress and
     fetches the result into the cache."""
 
-    def __init__(self, library, worker, settings):
-        self.lib, self.worker, self.s = library, worker, settings
+    def __init__(self, library, pool, settings):
+        self.lib, self.pool, self.s = library, pool, settings
         self.jobs = {}
         self.lock = threading.Lock()
-        self.uploads = threading.Semaphore(int(settings["max_uploads"]))
+        self.uploads = PriorityGate(int(settings["max_uploads"]))
 
     def ensure(self, song, priority=5):
         """Start the split for `song` unless it is done or running. Returns the Job, or None when the song
@@ -170,26 +105,48 @@ class Jobs:
         threading.Thread(target=self._run, args=(job,), daemon=True, name="job-" + song.id).start()
         return job
 
+    def _send(self, job, ranked, path):
+        """Offer the file to the workers in order until one takes it. Returns the worker."""
+        song, s = job.song, self.s
+        params = {"id": song.id, "name": path.name, "format": self.lib.fmt, "bitrate": s["bitrate"], "stems": "instrumental", "priority": job.priority}
+        if s["model"]:
+            params["model"] = s["model"]                         # else the worker's default model or chain
+        q = urllib.parse.urlencode(params)
+        size, errors = path.stat().st_size, []
+        for est, w in ranked:
+            try:
+                with open(path, "rb") as f:
+                    code, body = w.request("POST", "/jobs?" + q, body=f, headers={"Content-Length": str(size)})
+            except WorkerError as e:
+                errors.append("%s: %s" % (w.name, e))
+                continue
+            if code in (200, 202):
+                log.info("job %s placed on %s (estimate %.0f s)", song.rel, w.name, est)
+                return w, est
+            errors.append("%s refused (%s): %s" % (w.name, code, body.get("error", body)))
+        raise WorkerError("; ".join(errors))
+
     def _run(self, job):
         song, s = job.song, self.s
         tmp = None
         try:
-            with self.uploads:
+            job.set(state="preparing", stage="Getting the song")
+            path = song.fetch()
+            job.set(state="queued", stage="Looking for a worker")
+            ranked = self.pool.ranked(song.duration, s["model"])
+            if not ranked:
+                raise WorkerError("no worker answered: %s" % ", ".join(u for w in self.pool.workers for u in w.urls))
+            job.set(eta0=ranked[0][0], eta_s=None)
+            self.uploads.acquire(job.priority)
+            try:
                 job.set(state="uploading", stage="Sending to the worker")
-                params = {"id": song.id, "name": song.path.name, "format": self.lib.fmt, "bitrate": s["bitrate"],
-                          "stems": "instrumental", "priority": job.priority}
-                if s["model"]:
-                    params["model"] = s["model"]                 # else the worker's default model or chain
-                q = urllib.parse.urlencode(params)
-                size = song.path.stat().st_size
-                with open(song.path, "rb") as f:
-                    code, body = self.worker.request("POST", "/jobs?" + q, body=f, headers={"Content-Length": str(size)})
-            if code not in (200, 202):
-                raise WorkerError("worker refused the job (%s): %s" % (code, body.get("error", body)))
-            job.set(state="processing", stage="Queued on the worker")
+                w, est = self._send(job, ranked, path)
+            finally:
+                self.uploads.release()
+            job.set(state="processing", stage="Queued on the worker", worker=w.name, eta0=est)
             deadline = time.time() + s["job_timeout_s"]
             while True:
-                code, st = self.worker.request("GET", "/jobs/" + song.id)
+                code, st = w.request("GET", "/jobs/" + song.id)
                 st = st.get("job", st)                           # the worker answers {"ok": true, "job": {...}}
                 if code == 404:
                     raise WorkerError("the worker lost the job")
@@ -206,16 +163,16 @@ class Jobs:
             dest = self.lib.cache_path(song)
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(dest.name + ".part")
-            code, _ = self.worker.request("GET", "/jobs/%s/result?stem=instrumental" % song.id, stream_to=str(tmp))
+            code, _ = w.request("GET", "/jobs/%s/result?stem=instrumental" % song.id, stream_to=str(tmp))
             if code != 200 or not tmp.is_file() or tmp.stat().st_size == 0:
                 raise WorkerError("could not download the result (%s)" % code)
             os.replace(tmp, dest)
             try:
-                self.worker.request("DELETE", "/jobs/" + song.id)          # the cache is now the only copy we need
+                w.request("DELETE", "/jobs/" + song.id)          # the cache is now the only copy we need
             except WorkerError:
                 pass
             job.set(state="done", stage="Ready", progress=100, eta_s=0)
-            log.info("instrumental ready: %s (%s)", song.rel, job.model_used)
+            log.info("instrumental ready: %s (%s on %s, %.0f s)", song.rel, job.model_used, w.name, time.time() - job.started)
         except Exception as e:                                   # noqa: BLE001 - a failed job must never kill the service
             log.warning("job %s failed: %s", song.rel, e)
             job.set(state="failed", stage="Failed", error=str(e))
@@ -256,7 +213,7 @@ def catalog_entry(song, base, with_original):
     return entry
 
 
-def make_handler(cat, jobs, worker, mgr, settings):
+def make_handler(cat, jobs, pool, mgr, settings):
     token = settings["token"]
     counter = iter(range(1, 1 << 62))
 
@@ -338,7 +295,10 @@ def make_handler(cat, jobs, worker, mgr, settings):
         def send_paced(self, song, job):
             """Send the original while `job` runs: a small chunk every `pace_interval` seconds, so the app's read
             timeout and stall watchdog never fire, then the rest at full speed once the instrumental exists."""
-            path = song.path
+            try:
+                path = song.fetch()
+            except Exception as e:                           # noqa: BLE001 - the source could not give the file
+                return self.fail(502, "cannot get the song from %s: %s" % (song.source, e))
             size = path.stat().st_size
             chunk, interval = settings["pace_bytes"], settings["pace_interval"]
             give_up = time.time() + settings["pace_max_s"]
@@ -353,7 +313,7 @@ def make_handler(cat, jobs, worker, mgr, settings):
                     while sent < size:
                         pacing = job is not None and not job.done.is_set() and time.time() < give_up and size - sent > chunk
                         if pacing:
-                            want = pace_amount(size, sent, job.progress, chunk)
+                            want = pace_amount(size, sent, hold_progress(job, settings["hold_mode"]), chunk)
                             if want == 0:                       # held back at the end: nothing to send, wait for the job
                                 job.done.wait(interval)
                                 continue
@@ -392,8 +352,11 @@ def make_handler(cat, jobs, worker, mgr, settings):
                         return self.send_json(200, {"ok": True, "sources": mgr.status(check=True)})
                     if u.path == "/api/search":
                         q = query.get("q", [""])[0]
-                        base = self.base_url()
-                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in cat.search(q, int(query.get("limit", ["50"])[0]))]})
+                        base, limit = self.base_url(), int(query.get("limit", ["50"])[0])
+                        found = mgr.live_search(q) if q else {}
+                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in cat.search(q, limit)], "live": found})
+                    if u.path == "/api/workers":
+                        return self.send_json(200, {"ok": True, "workers": pool.status()})
                 if u.path == "/":
                     return self.page()
                 self.fail(404, "not found")
@@ -457,9 +420,9 @@ def make_handler(cat, jobs, worker, mgr, settings):
                 if song.instrumental_src:
                     return self.send_paced(song, None)
                 job = jobs.ensure(song, priority=5)
-                return self.send_paced(song, job)
+                return self.send_paced(song, job if settings["hold_mode"] != "off" else None)
             if what == "original":
-                return self.send_file(song.path)
+                return self.send_file(song.fetch())
             if what == "lyric":
                 return self.send_file(song.lyric) if song.lyric else self.fail(404, "no lyrics")
             if what == "accompany":
@@ -480,7 +443,7 @@ def make_handler(cat, jobs, worker, mgr, settings):
         def status(self):
             return {"ok": True, "version": VERSION, "songs": cat.index.count(hidden=False),
                     "paired_instrumentals": cat.index.count(hidden=True), "cached": cat.cached_count(),
-                    "index_version": cat.index.version, "sources": mgr.status(), "worker": worker.health(),
+                    "index_version": cat.index.version, "sources": mgr.status(), "workers": pool.status(), "hold_mode": settings["hold_mode"],
                     "jobs": jobs.views()[:50]}
 
         def page(self):
@@ -491,15 +454,16 @@ def make_handler(cat, jobs, worker, mgr, settings):
             srows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s ms</td><td>%s</td><td>%s</td></tr>" % tuple(
                 html.escape(str(x)) for x in (s["name"], s["type"], "up" if ck[s["name"]]["ok"] else "DOWN", ck[s["name"]]["latency_ms"],
                                               "%d songs%s" % (s["songs"], ", scanning" if s["scanning"] else ""), ck[s["name"]]["detail"] or s["error"])) for s in st["sources"])
-            w = st["worker"]
+            wrows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % tuple(html.escape(str(x)) for x in (
+                w["name"], "up" if w["ok"] else "DOWN", w["running"], w["counts"].get("queued", 0), w["error"] or ", ".join(w["urls"]))) for w in st["workers"])
             body = ("<!doctype html><meta charset=utf-8><title>Maidong service</title><style>body{font:14px sans-serif;margin:2em}td,th{padding:2px 10px;text-align:left}</style>"
                     "<h2>Maidong on-demand service %s</h2><p>%d songs, %d with a standalone instrumental, %d cached.</p>"
                     "<p>Catalog URL for the app: <code>%s/catalog.json</code></p>"
                     "<h3>Sources</h3><table><tr><th>Name<th>Type<th>Reachable<th>Latency<th>Library<th>Detail</tr>%s</table>"
-                    "<h3>Worker</h3><p>%s</p>"
+                    "<h3>Workers</h3><table><tr><th>Name<th>State<th>Running<th>Queued<th>Detail</tr>%s</table>"
                     "<h3>Jobs</h3><table><tr><th>Song<th>State<th>Stage<th>Progress<th>Detail</tr>%s</table>"
                     % (VERSION, st["songs"], st["paired_instrumentals"], st["cached"], html.escape(self.base_url()), srows,
-                       html.escape("ok, %s running, %s queued" % (w.get("running", "?"), w.get("counts", {}).get("queued", 0)) if w.get("ok") else "DOWN: " + str(w.get("error", ""))),
+                       wrows,
                        jrows)).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -525,6 +489,7 @@ def load_settings(argv=None):
     ap.add_argument("--public-url", help="base URL written into catalog.json; default is taken from each request (env PUBLIC_URL)")
     ap.add_argument("--model", help="worker model, profile or chain name (env WORKER_MODEL, default: the worker's default)")
     ap.add_argument("--format", choices=("mp3", "m4a"), help="cache format (env CACHE_FORMAT, default mp3)")
+    ap.add_argument("--hold-mode", choices=("pace", "eta", "off"), help="what the app's download does while the split runs (env HOLD_MODE, default pace)")
     ap.add_argument("--original-url", action="store_true", default=None, help="also give each song an originalUrl")
     args = ap.parse_args(argv)
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8")) if args.config else {}
@@ -547,6 +512,8 @@ def load_settings(argv=None):
         "port": pick(args.port, "SERVICE_PORT", "port", 8080, int),
         "token": pick(args.token, "SERVICE_TOKEN", "token", ""),
         "public_url": pick(args.public_url, "PUBLIC_URL", "public_url", ""),
+        "workers": cfg.get("workers", []),
+        "hold_mode": pick(args.hold_mode, "HOLD_MODE", "hold_mode", "pace"),
         "model": pick(args.model, "WORKER_MODEL", "model", ""),
         "format": pick(args.format, "CACHE_FORMAT", "format", "mp3"),
         "bitrate": pick(None, "CACHE_BITRATE", "bitrate", "256k"),
@@ -563,12 +530,16 @@ def load_settings(argv=None):
         "full_scan_hours": pick(None, "FULL_SCAN_HOURS", "full_scan_hours", 24.0, float),
         "pinyin_file": pick(None, "PINYIN_FILE", "pinyin_file", ""),
     }
+    if s["hold_mode"] not in ("pace", "eta", "off"):
+        ap.error("hold_mode must be pace, eta or off")
     if not s["sources"]:
         if not s["music_dir"]:
             ap.error("set --music-dir / MUSIC_DIR, or give \"sources\" in the config file")
         s["sources"] = [{"name": "local", "type": "local", "path": s["music_dir"]}]
+    if not s["workers"]:
+        s["workers"] = [{"name": "worker", "urls": s["worker_urls"], "token": s["worker_token"]}]
     if not s["cache_dir"]:
-        first = next((Path(x["path"]).resolve() for x in s["sources"] if x.get("type") == "local"), None)
+        first = next((Path(x["path"]).resolve() for x in s["sources"] if x.get("type", "local") == "local"), None)
         if first is None:
             ap.error("set --cache-dir / CACHE_DIR")
         s["cache_dir"] = str(first.parent / (first.name + "-instrumentals"))
@@ -581,8 +552,11 @@ def make_sources(settings):
         kind = c.get("type", "local")
         if kind == "local":
             out.append(LocalSource(c["name"], c["path"], exclude=[settings["cache_dir"]]))
+        elif kind == "subsonic":
+            out.append(SubsonicSource(c["name"], c["url"], user=c.get("user", ""), password=c.get("password", ""), api_key=c.get("api_key", ""),
+                                      search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging")))
         else:
-            raise ValueError("source %r: type %r is not supported (yet)" % (c.get("name"), kind))
+            raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]
     if len(set(names)) != len(names):
         raise ValueError("source names must be unique: %s" % names)
@@ -599,20 +573,21 @@ def build(settings):
         s.bind(index, pin)
     mgr = SourceManager(sources, index, settings["scan_interval_s"], settings["full_scan_hours"])
     cat = Catalog(index, mgr.sources, settings["cache_dir"], settings["format"])
-    worker = Worker(settings["worker_urls"], settings["worker_token"])
-    jobs = Jobs(cat, worker, settings)
-    return cat, jobs, worker, mgr
+    pool = WorkerPool([Worker(w["urls"] if isinstance(w["urls"], list) else str(w["urls"]).split(","), w.get("token", ""), name=w.get("name", "worker%d" % i))
+                       for i, w in enumerate(settings["workers"])])
+    jobs = Jobs(cat, pool, settings)
+    return cat, jobs, pool, mgr
 
 
 def main(argv=None):
     level = logsetup.setup()
     settings = load_settings(argv)
-    cat, jobs, worker, mgr = build(settings)
+    cat, jobs, pool, mgr = build(settings)
     mgr.start()
-    server = ThreadingHTTPServer((settings["host"], settings["port"]), make_handler(cat, jobs, worker, mgr, settings))
+    server = ThreadingHTTPServer((settings["host"], settings["port"]), make_handler(cat, jobs, pool, mgr, settings))
     server.daemon_threads = True
-    log.info("service %s on %s:%d, sources %s, cache %s, worker %s", VERSION, settings["host"], settings["port"],
-             ",".join(mgr.sources), settings["cache_dir"], ",".join(worker.urls))
+    log.info("service %s on %s:%d, sources %s, cache %s, workers %s, hold_mode %s", VERSION, settings["host"], settings["port"],
+             ",".join(mgr.sources), settings["cache_dir"], ",".join(w.name for w in pool.workers), settings["hold_mode"])
     if level is None:
         print("service %s listening on %s:%d (logging is off: set SERVICE_LOG=1 or debug)" % (VERSION, settings["host"], settings["port"]), flush=True)
     if not settings["token"]:

@@ -226,6 +226,176 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(res["errors"], 0)
 
 
+class FakeSubsonic:
+    """Minimal Subsonic server: ping, getScanStatus, search3 (paged) and download. Checks the token auth."""
+
+    def __init__(self, songs, password="pw"):
+        import hashlib
+        import urllib.parse as up
+        from http.server import BaseHTTPRequestHandler
+        self.songs, self.password, self.calls, self.scan_count = songs, password, [], len(songs)
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                u = up.urlsplit(self.path)
+                q = {k: v[0] for k, v in up.parse_qs(u.query).items()}
+                outer.calls.append((u.path, q))
+                ok = q.get("t") == hashlib.md5((outer.password + q.get("s", "")).encode()).hexdigest() or q.get("apiKey") == "key"
+                if not ok:
+                    return self.reply({"status": "failed", "error": {"code": 40, "message": "Wrong username or password"}})
+                ep = u.path.rsplit("/", 1)[-1]
+                if ep == "ping":
+                    return self.reply({"status": "ok", "version": "1.16.1", "type": "fake", "serverVersion": "1"})
+                if ep == "getScanStatus":
+                    return self.reply({"status": "ok", "scanStatus": {"scanning": False, "count": outer.scan_count, "lastScan": "t1"}})
+                if ep == "search3":
+                    term = q.get("query", "").strip('"').lower()
+                    hits = [x for x in outer.songs if term in (x["title"] + x["artist"]).lower()]
+                    off, n = int(q.get("songOffset", 0)), int(q.get("songCount", 20))
+                    return self.reply({"status": "ok", "searchResult3": {"song": hits[off:off + n]}})
+                if ep == "download":
+                    body = b"AUDIO" * 1000 + q["id"].encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    return self.wfile.write(body)
+                self.send_response(404)
+                self.end_headers()
+
+            def reply(self, body):
+                data = json.dumps({"subsonic-response": body}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def stop(self):
+        self.server.shutdown()
+
+
+def sub_song(i, title, artist, album="A"):
+    return {"id": "s%d" % i, "title": title, "artist": artist, "album": album, "track": i, "duration": 200, "suffix": "mp3",
+            "size": 5000, "path": "%s/%s/%02d %s.mp3" % (artist, album, i, title)}
+
+
+class SubsonicTest(unittest.TestCase):
+    def setUp(self):
+        import index as idx
+        import pinyin as pin
+        import subsonic
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = FakeSubsonic([sub_song(i, "歌%d" % i, "歌手") for i in range(1, 8)] + [sub_song(9, "Hello", "Adele")])
+        self.index = idx.Index(":memory:")
+        self.src = subsonic.SubsonicSource("nav", self.fake.url, user="u", password="pw", staging=self.tmp.name)
+        self.src.bind(self.index, pin.Pinyin(None))
+        subsonic.PAGE = 3                                        # force several pages
+
+    def tearDown(self):
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def test_check_uses_token_auth_and_reports_wrong_password(self):
+        self.assertTrue(self.src.check()["ok"])
+        bad = type(self.src)("x", self.fake.url, user="u", password="nope")
+        r = bad.check()
+        self.assertFalse(r["ok"])
+        self.assertIn("Wrong username", r["detail"])
+
+    def test_check_reports_unreachable_source(self):
+        self.fake.stop()
+        r = type(self.src)("x", "http://127.0.0.1:1", user="u", password="pw", timeout=1).check()
+        self.assertFalse(r["ok"])
+
+    def test_scan_pages_through_every_song_and_cheap_scan_skips_when_unchanged(self):
+        res = self.src.scan(full=True)
+        self.assertEqual(res["songs"], 8)
+        self.assertEqual(self.index.count("nav"), 8)
+        calls = len([c for c in self.fake.calls if c[0].endswith("search3")])
+        self.assertEqual(self.src.scan(full=False), {"changed": False})
+        self.assertEqual(len([c for c in self.fake.calls if c[0].endswith("search3")]), calls)
+        self.fake.songs.pop()                                    # a song disappears and the server's count changes
+        self.fake.scan_count -= 1
+        self.assertEqual(self.src.scan(full=False)["removed"], 1)
+        self.assertEqual(self.index.count("nav"), 7)
+
+    def test_empty_answer_never_wipes_the_index(self):
+        self.src.scan(full=True)
+        self.fake.songs.clear()
+        with self.assertRaises(Exception):
+            self.src.scan(full=True)
+        self.assertEqual(self.index.count("nav"), 8)
+
+    def test_row_has_pinyin_and_remote_id_and_fetch_downloads_once(self):
+        self.src.scan(full=True)
+        row = self.index.get(sources.song_id("nav", "s1"))
+        self.assertEqual(row["ref"], "s1")
+        self.assertEqual(row["rel"], "歌手/A/01 歌1.mp3")
+        p = self.src.fetch(row)
+        self.assertTrue(p.read_bytes().endswith(b"s1"))
+        n = len([c for c in self.fake.calls if c[0].endswith("download")])
+        self.src.fetch(row)
+        self.assertEqual(len([c for c in self.fake.calls if c[0].endswith("download")]), n)
+
+    def test_search_only_source_is_not_synced_but_finds_and_indexes_matches(self):
+        import subsonic
+        octo = subsonic.SubsonicSource("octo", self.fake.url, api_key="key", search_only=True, staging=self.tmp.name)
+        import pinyin as pin
+        octo.bind(self.index, pin.Pinyin(None))
+        self.assertEqual(octo.scan(full=True), {"skipped": "search only"})
+        self.assertEqual(self.index.count("octo"), 0)
+        mgr = sources.SourceManager([octo], self.index)
+        found = mgr.live_search("hello")
+        self.assertEqual(found, {"octo": 1})
+        self.assertEqual(self.index.search("hello")[0]["source"], "octo")
+
+
+class HoldTest(unittest.TestCase):
+    def job(self, **kw):
+        j = service.Job(type("S", (), {"id": "x", "title": "t", "singer": "s"})(), 5)
+        j.set(**kw)
+        return j
+
+    def test_pace_follows_reported_progress_and_eta_follows_time(self):
+        j = self.job(state="processing", progress=10, eta0=100.0)
+        j.started = 1000.0
+        self.assertEqual(service.hold_progress(j, "pace", now=1050.0), 10)
+        self.assertEqual(service.hold_progress(j, "eta", now=1050.0), 50)        # half of the 100 s estimate has passed
+        self.assertEqual(service.hold_progress(j, "eta", now=1500.0), 95)        # never completes before the file is ready
+        j.set(eta_s=20)
+        j.updated = 1060.0
+        self.assertEqual(service.hold_progress(j, "eta", now=1070.0), 87)        # 70 s of 80 s (60 elapsed + 20 left)
+
+    def test_priority_gate_lets_real_requests_in_before_prefetch(self):
+        import workers
+        gate = workers.PriorityGate(1)
+        gate.acquire(5)
+        order = []
+
+        def take(prio, label):
+            gate.acquire(prio)
+            order.append(label)
+            gate.release()
+        ts = [threading.Thread(target=take, args=(50, "prefetch")), threading.Thread(target=take, args=(5, "tap"))]
+        ts[0].start()
+        time.sleep(0.2)
+        ts[1].start()
+        time.sleep(0.2)
+        gate.release()
+        for t in ts:
+            t.join(5)
+        self.assertEqual(order, ["tap", "prefetch"])
+
+
 class EndToEndTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -248,7 +418,7 @@ class EndToEndTest(unittest.TestCase):
         cls.settings = {"sources": [{"name": "local", "type": "local", "path": str(cls.root / "music")}], "data_dir": str(cls.root / "data"), "scan_interval_s": 300, "full_scan_hours": 24, "pinyin_file": "", "music_dir": str(cls.root / "music"), "cache_dir": str(cls.root / "cache"), "worker_urls": ["127.0.0.1:1", "127.0.0.1:%d" % cls.wport],
                         "worker_token": "wt", "host": "127.0.0.1", "port": 0, "token": "st", "public_url": "", "model": "", "format": "mp3",
                         "bitrate": "128k", "original_url": False, "max_uploads": 2, "poll_s": 0.2, "retry_s": 60, "job_timeout_s": 60,
-                        "pace_bytes": 256, "pace_interval": 0.1, "pace_max_s": 60, "accompany_wait_s": 20}
+                        "hold_mode": "pace", "workers": [{"name": "w1", "urls": ["127.0.0.1:1", "127.0.0.1:%d" % cls.wport], "token": "wt"}], "pace_bytes": 256, "pace_interval": 0.1, "pace_max_s": 60, "accompany_wait_s": 20}
         cls.cat, cls.jobs, cls.w, cls.mgr = service.build(cls.settings)
         cls.mgr.scan(full=True, wait=True)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), service.make_handler(cls.cat, cls.jobs, cls.w, cls.mgr, cls.settings))
@@ -271,7 +441,16 @@ class EndToEndTest(unittest.TestCase):
         return next(e for e in json.load(self.get("/catalog.json")) if e["title"] == title)
 
     def test_1_falls_back_to_second_worker_address(self):
-        self.assertEqual(self.w.resolve(force=True), "http://127.0.0.1:%d" % self.wport)
+        self.assertEqual(self.w.workers[0].resolve(force=True), "http://127.0.0.1:%d" % self.wport)
+
+    def test_11_pool_skips_a_dead_worker_and_estimates_from_measured_speed(self):
+        import workers
+        dead = workers.Worker(["127.0.0.1:1"], name="dead")
+        pool = workers.WorkerPool([dead, self.w.workers[0]])
+        ranked = pool.ranked(200)
+        self.assertEqual([w.name for _, w in ranked], ["w1"])
+        self.assertGreater(ranked[0][0], 0)
+        self.assertEqual([w["ok"] for w in pool.status()], [False, True])
 
     def test_2_catalog_uses_the_request_host(self):
         e = self.entry("爱在西元前")
@@ -316,7 +495,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 401)
         st = json.load(self.get("/api/status?token=st"))
         self.assertEqual(st["songs"], 2)
-        self.assertTrue(st["worker"]["ok"])
+        self.assertTrue(st["workers"][0]["ok"])
 
     def test_7_status_page_lists_sources(self):
         page = self.get("/").read()

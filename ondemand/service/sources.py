@@ -90,8 +90,16 @@ class Source:
     def path_of(self, song):
         raise NotImplementedError
 
+    def fetch(self, song):
+        """A local file with the song's audio, fetched first when the source is remote."""
+        return self.path_of(song)
+
     def lyric_path(self, song):
         return None
+
+    def live_search(self, query, limit=20):
+        """Songs found by asking the source itself (search-only sources). Returns index rows."""
+        return []
 
     def instr_path(self, song):
         return None
@@ -361,6 +369,31 @@ class SourceManager:
         for n, r in out.items():
             log.info("check %s: %s", n, r)
         return out
+
+    def live_search(self, query, timeout=8.0):
+        """Ask every search-only source in parallel; matches are added to the index (so they appear in the catalog and can
+        be played). Returns {source: number of matches or an error text}."""
+        out, threads = {}, []
+
+        def one(src):
+            try:
+                rows = src.live_search(query)
+                if rows:
+                    self.index.upsert_many(rows)
+                    self.index.bump()
+                out[src.name] = len(rows)
+            except Exception as e:                               # noqa: BLE001
+                log.warning("search on %s failed: %s", src.name, e)
+                out[src.name] = "error: %s" % e
+        for s in self.sources.values():
+            if getattr(s, "search_only", False):
+                t = threading.Thread(target=one, args=(s,), daemon=True, name="search-" + s.name)
+                t.start()
+                threads.append(t)
+        end = time.time() + timeout
+        for t in threads:
+            t.join(max(0.0, end - time.time()))
+        return dict(out)
 
     def status(self, check=False):
         reach = self.check_all() if check else {}

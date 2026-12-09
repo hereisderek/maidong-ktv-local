@@ -45,11 +45,57 @@ Off by default. Turn it on with `SERVICE_LOG=info` (or `1`, `debug`, `warning`);
 rotating file. `info` covers startup, scans (counts and timings), source checks and every job; `debug` adds one line per HTTP
 request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database batch and the pacing steps.
 
-## Worker address
+## Sources
 
-`--worker-url` takes one or more addresses separated by commas, tried in order: IP, hostname, Tailscale name
-(`192.168.1.50:8780,pc.lan:8780,pc.tailnet.ts.net:8780`). The first one that answers `/health` is used and rechecked
-every 30 s or after an error. Switching the worker to another machine is a change to this setting.
+`MUSIC_DIR` is the one-line setup (one local source). For more, give `sources` in the `--config` JSON file:
+
+```json
+{"sources": [
+  {"name": "local",  "type": "local",    "path": "/music"},
+  {"name": "navi",   "type": "subsonic", "url": "http://saltbox:4533", "user": "me", "password": "..."},
+  {"name": "octo",   "type": "subsonic", "url": "https://octo.example.org", "api_key": "...", "search_only": true}
+]}
+```
+
+* **local**: a folder, scanned as described above.
+* **subsonic** (Navidrome, Airsonic, ...): synced into the index by paging `search3`. The cheap scan only asks `getScanStatus`
+  and re-reads everything when its song count or last-scan time changed. If the server is down or returns no songs, the songs
+  already indexed stay. Auth is token + salt (`password`) or `api_key` (OpenSubsonic). The audio is downloaded to
+  `<data dir>/staging` when a song is played or split.
+* **search_only** (octo-fiesta): nothing is synced. `GET /api/search?q=` asks the server and adds the matches to the index, so
+  they appear in the catalog and can be played.
+
+Sources are scanned and checked in parallel and their songs share one catalog. Keep passwords in the config file, not in the
+command line.
+
+## Workers
+
+`WORKER_URL` is the one-line setup: one worker, with one or more addresses separated by commas, tried in order (IP, hostname,
+Tailscale name). The first that answers `/health` is used and rechecked every 30 s or after an error.
+
+For several workers, give `workers` in the config file:
+
+```json
+{"workers": [
+  {"name": "pc",  "urls": ["192.168.1.50:8780", "pc.tailnet.ts.net:8780"], "token": "..."},
+  {"name": "mac", "urls": ["mac.lan:8780"], "token": "..."}
+]}
+```
+
+Each job goes to the worker that will finish it soonest: queued + running work on that worker, divided by how many jobs it runs
+at once, plus this job's length, all multiplied by the worker's **measured** speed for the model (`rtf`, from its own stats).
+A worker that is down or refuses the job is skipped and the next is tried. Real requests are uploaded before prefetches.
+
+## Hold mode
+
+What the app's download does while a song is being split (`HOLD_MODE` or `hold_mode`, default `pace`). The app plays what it
+downloaded, and you do not want vocals during karaoke, so by default the download waits for the instrumental.
+
+| Mode | Behaviour |
+|---|---|
+| `pace` | The file is sent slowly; the share sent follows the worker's reported progress, so the app's download bar shows the real conversion progress. The last bytes arrive when the instrumental is ready. |
+| `eta` | Same, but the bar follows elapsed time against an estimate (the worker's measured speed and queue ahead, refined by its own ETA), so it moves smoothly. Never above 95% until ready. |
+| `off` | The original is sent at once (with vocals); the split still runs and `/accompany` answers when it is ready. |
 
 ## Settings
 
@@ -62,7 +108,8 @@ Command line > environment > `--config` JSON file (same key names, lower case).
 | `SERVICE_LOG`, `SERVICE_LOG_FILE` | off | See Logging. |
 | `SCAN_INTERVAL_S` (300), `FULL_SCAN_HOURS` (24), `PINYIN_FILE` | | Scan schedule; another pinyin table. |
 | `--cache-dir` / `CACHE_DIR` | `<music dir>-instrumentals` beside it | Where instrumentals are saved. May be inside the library; it is skipped when scanning. |
-| `--worker-url` / `WORKER_URL` | `127.0.0.1:8780` | Worker address(es). |
+| `--worker-url` / `WORKER_URL` | `127.0.0.1:8780` | Worker address(es), one worker. Use `workers` in the config for several. |
+| `--hold-mode` / `HOLD_MODE` | `pace` | `pace`, `eta` or `off`; see Hold mode. |
 | `--worker-token` / `WORKER_TOKEN` | | Worker bearer token. |
 | `--token` / `SERVICE_TOKEN` | | Needed for `/api/*`. The catalog and song files stay open on the LAN because the app cannot send a token. |
 | `--public-url` / `PUBLIC_URL` | from the request | Base URL written into `catalog.json`. Set it behind a reverse proxy. |
@@ -77,16 +124,17 @@ Command line > environment > `--config` JSON file (same key names, lower case).
 |---|---|
 | `GET /catalog.json` | The app's network library: `id, title, singer, album, category, language, pinyin, url, accompanyUrl, lyricUrl`. |
 | `GET /song/<id>/main`, `/original`, `/accompany`, `/lyric` | Song files; Range supported except on the paced `main`. |
-| `GET /api/status` | Counts, sources, worker health, jobs (token). |
+| `GET /api/status` | Counts, sources, workers, jobs (token). |
+| `GET /api/workers` | Each worker's state and queue (token). |
 | `GET /api/sources`, `POST /api/sources/check` | Reachability and state of each source (token). |
-| `GET /api/search?q=` | Search the index by title, singer, album or pinyin (token). |
+| `GET /api/search?q=` | Search the index by title, singer, album or pinyin; also asks the search-only sources (token). |
 | `POST /api/prefetch?ids=a,b` or `?all=1&limit=50` | Split songs ahead of time at low priority (token). |
 | `POST /api/rescan?source=&full=1&wait=1` | Scan now, one source or all (token). |
 
 ## Not done yet
 
-* Only local folders are a source so far. Next: Subsonic/Navidrome (synced) and octo-fiesta (search only), then several workers.
-* No own Subsonic API yet, and no automatic prefetch ordered by what you play.
+* No own Subsonic API yet (planned: `/rest/*` with a virtual "Karaoke" folder), and no automatic prefetch ordered by what you play.
+* Subsonic sources have no lyrics yet, and not been run against a real Navidrome or octo-fiesta (tested against a fake server).
 * `category` is always `全部`; `language` is guessed from the script.
 * Not tested with the app on a device. Unknown until then: whether the app's download manager accepts the slow download
   (it has a 25 s stall watchdog), and whether the backing-track sidecar is fetched on that download path.

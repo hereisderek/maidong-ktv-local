@@ -20,6 +20,10 @@ class Song:
     def path(self):
         return self.src.path_of(self.row)
 
+    def fetch(self):
+        """Local file with the audio (downloaded first for a remote source)."""
+        return self.src.fetch(self.row)
+
     @property
     def lyric(self):
         return self.src.lyric_path(self.row)

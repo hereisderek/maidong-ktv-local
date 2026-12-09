@@ -12,5 +12,6 @@ change to `ondemand/worker/`. Each file also has a `build:` block when you would
 | `compose.windows-all-in-one.yml` | service and worker on one Windows PC with an NVIDIA GPU |
 | `compose.linux-all-in-one.yml` | service and worker on one Linux host, CPU |
 | `compose.remote-worker.yml` | service on an always-on box, worker on another machine |
+| `compose.service-config.yml` | service with several sources (local, Navidrome, octo-fiesta) and workers from a JSON file |
 
 The catalog service image is `ghcr.io/hereisderek/maidong-service:latest` (source `ondemand/service`, built by the same Action).

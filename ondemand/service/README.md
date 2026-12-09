@@ -47,7 +47,7 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
 
 ## Sources
 
-`MUSIC_DIR` is the one-line setup (one local source). For more, give `sources` in the `--config` JSON file:
+`MUSIC_DIR` is the one-line setup (one local source). A complete sample file with every key is `service.example.json`; point `SERVICE_CONFIG` (or `--config`) at your copy. For more, give `sources` in the `--config` JSON file:
 
 ```json
 {"sources": [

@@ -59,7 +59,7 @@ jobs:
             ${{ steps.meta.outputs.repo }}:${{ matrix.target }}-${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-      - name: smoke test (cpu image: starts and answers /health)
+      - name: smoke test the cpu image (starts, answers /health)
         if: matrix.target == 'cpu' && github.event_name != 'pull_request'
         run: |
           docker run -d --name w -p 8780:8780 ${{ steps.meta.outputs.repo }}:cpu

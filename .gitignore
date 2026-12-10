@@ -25,3 +25,6 @@ tools/__pycache__/
 ondemand/service/service.json
 secrets.env
 *.secrets.env
+
+__pycache__/
+*.pyc

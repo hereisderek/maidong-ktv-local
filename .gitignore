@@ -20,11 +20,3 @@ gradle.properties
 # Temp files
 .tmp_muse.db
 tools/__pycache__/
-
-# On-demand service: real config and secrets stay out of git (commit *.sops.* encrypted copies instead)
-ondemand/service/service.json
-secrets.env
-*.secrets.env
-
-__pycache__/
-*.pyc

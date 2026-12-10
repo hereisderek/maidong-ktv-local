@@ -955,6 +955,8 @@ class EndToEndTest(unittest.TestCase):
             except urllib.error.HTTPError as e:
                 status, body = e.code, b""
             self.assertEqual((status, body), (code, b""), path)
+        r = urllib.request.urlopen(urllib.request.Request(self.base + "/song/%s/main" % sid, method="HEAD"), timeout=30)
+        self.assertEqual(int(r.headers["Content-Length"]), len(self.get("/song/%s/original" % sid).read()))
 
     def entry(self, title):
         return next(e for e in json.load(self.get("/catalog.json")) if e["title"] == title)

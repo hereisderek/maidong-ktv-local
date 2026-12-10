@@ -427,13 +427,33 @@ def make_handler(cat, jobs, pool, mgr, settings):
                     pass
 
         def do_HEAD(self):
-            """Header-only answer (the app's downloader sends HEAD first). Never fetches or splits: the length is unknown here."""
+            """Headers of what GET would send. The app's downloader sends HEAD first and needs the real Content-Length
+            (without it okdownload fails the block), so a main/original is fetched (cached for the GET that follows).
+            Never starts a split job."""
             self.begin()
             parts = [urllib.parse.unquote(p) for p in urllib.parse.urlsplit(self.path).path.strip("/").split("/")]
-            ok = (len(parts) == 3 and parts[0] == "song" and cat.get(parts[1]) is not None) or parts == ["health"] or parts == ["catalog.json"]
-            self.send_response(200 if ok else 404)
-            self.send_header("Content-Type", "application/octet-stream" if len(parts) == 3 else "application/json; charset=utf-8")
-            self.send_header("Accept-Ranges", "none")
+            if len(parts) == 3 and parts[0] == "song":
+                song = cat.get(parts[1])
+                if not song:
+                    return self.fail_head(404)
+                if parts[2] in ("main", "original"):
+                    try:
+                        path = song.fetch()
+                    except Exception as e:                       # noqa: BLE001
+                        log.warning("HEAD %s: %s", song.rel, e)
+                        return self.fail_head(502)
+                    self.send_response(200)
+                    self.send_header("Content-Type", CTYPES.get(path.suffix.lower(), "application/octet-stream"))
+                    self.send_header("Content-Length", str(path.stat().st_size))
+                    return self.end_headers()
+                return self.fail_head(404)
+            self.send_response(200 if parts in (["health"], ["catalog.json"]) else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def fail_head(self, code):
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_POST(self):

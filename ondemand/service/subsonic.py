@@ -206,12 +206,17 @@ class SubsonicSource(Source):
                 conn, r = self._open("download", {"id": song["ref"]}, timeout=FETCH_TIMEOUT)
                 if r.status != 200 or "json" in (r.getheader("Content-Type") or ""):
                     raise SubsonicError("download of %s failed: HTTP %d %s" % (song["ref"], r.status, r.read(200)[:200]))
+                want, got = r.getheader("Content-Length"), 0
                 with open(tmp, "wb") as f:
                     while True:
                         block = r.read(1 << 20)
                         if not block:
                             break
                         f.write(block)
+                        got += len(block)
+                if (want and want.isdigit() and got != int(want)) or got == 0:
+                    # a cut connection reads as a clean end with amt reads: never stage a short file as complete
+                    raise SubsonicError("download of %s was cut: %d of %s bytes" % (song["ref"], got, want or "?"))
                 conn.close()
                 os.replace(tmp, dest)
             except (OSError, http.client.HTTPException) as e:

@@ -127,6 +127,14 @@ Each job goes to the worker that will finish it soonest: queued + running work o
 at once, plus this job's length, all multiplied by the worker's **measured** speed for the model (`rtf`, from its own stats).
 A worker that is down or refuses the job is skipped and the next is tried. Real requests are uploaded before prefetches.
 
+## Slow sources
+
+`/original` and `/main` with `hold_mode=off` start the download of the file from a Subsonic/octo source in a thread. If it is not
+done after 1 s (`keepalive_grace_s`), the response starts at once as chunked and the first chunk's size line is padded with
+leading zeros, one every 5 s (`keepalive_s`). Leading zeros are valid hex digits, so the body is exact, but the app's read
+timeout (30 s) is reset by the bytes. A Range request is answered in full (200) in that case. A source that fails after the
+response started drops the connection (the app sees an error); the staged file is only ever a complete download.
+
 ## Hold mode
 
 What the app's download does while a song is being split (`HOLD_MODE` or `hold_mode`, default `pace`). The app plays what it

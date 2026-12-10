@@ -292,6 +292,63 @@ def make_handler(cat, jobs, pool, mgr, settings):
             except (BrokenPipeError, ConnectionResetError):
                 log.debug("req#%s client left while sending %s", self._rid, path.name)
 
+        def send_original(self, song):
+            """The original, without waiting silently for a slow source. `song.fetch()` runs in a thread. If it is not done
+            within `keepalive_grace_s`, the response starts at once as chunked and the size line of the first chunk is
+            padded with leading zeros, one per `keepalive_s`: the zeros are legal hex digits, so the body is exact, but the
+            app's read timeout is reset by the bytes. A Range request is answered in full (200) in that case.
+            When the source fails, a quick failure is a clean 502; a late one drops the connection mid chunk-size line,
+            which the client sees as an error. The staged file is only ever the complete download (see subsonic.fetch)."""
+            box = {}
+
+            def work():
+                try:
+                    box["path"] = song.fetch()
+                except Exception as e:                       # noqa: BLE001 - the source could not give the file
+                    box["error"] = e
+            th = threading.Thread(target=work, daemon=True)
+            th.start()
+            th.join(settings.get("keepalive_grace_s", 1.0))
+            if th.is_alive():
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.flush()
+                interval, t0 = settings.get("keepalive_s", 5.0), time.time()
+                log.info("keepalive %s: source is slow, holding the connection", song.rel)
+                try:
+                    while th.is_alive():
+                        self.wfile.write(b"0")
+                        self.wfile.flush()
+                        th.join(interval)
+                except (BrokenPipeError, ConnectionResetError):
+                    log.info("keepalive %s: client left after %.1fs (the download goes on)", song.rel, time.time() - t0)
+                    self.close_connection = True
+                    return
+                if "error" in box:
+                    log.warning("keepalive %s: source failed after %.1fs: %s", song.rel, time.time() - t0, box["error"])
+                    self.close_connection = True
+                    return
+                path = box["path"]
+                size = path.stat().st_size
+                try:
+                    self.wfile.write(("%x\r\n" % size).encode())
+                    with open(path, "rb") as f:
+                        while True:
+                            block = f.read(1 << 18)
+                            if not block:
+                                break
+                            self.wfile.write(block)
+                    self.wfile.write(b"\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+                return
+            if "error" in box:
+                return self.fail(502, "cannot get the song from %s: %s" % (song.source, box["error"]))
+            return self.send_file(box["path"])
+
         def send_paced(self, song, job):
             """Send the original while `job` runs: a small chunk every `pace_interval` seconds, so the app's read
             timeout and stall watchdog never fire, then the rest at full speed once the instrumental exists."""
@@ -420,9 +477,11 @@ def make_handler(cat, jobs, pool, mgr, settings):
                 if song.instrumental_src:
                     return self.send_paced(song, None)
                 job = jobs.ensure(song, priority=5)
-                return self.send_paced(song, job if settings["hold_mode"] != "off" else None)
+                if settings["hold_mode"] == "off":
+                    return self.send_original(song)
+                return self.send_paced(song, job)
             if what == "original":
-                return self.send_file(song.fetch())
+                return self.send_original(song)
             if what == "lyric":
                 return self.send_file(song.lyric) if song.lyric else self.fail(404, "no lyrics")
             if what == "accompany":

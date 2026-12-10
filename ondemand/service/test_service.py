@@ -303,6 +303,7 @@ class FakeSubsonic:
         import urllib.parse as up
         from http.server import BaseHTTPRequestHandler
         self.songs, self.password, self.calls, self.scan_count = songs, password, [], len(songs)
+        self.download_delay, self.download_fail = 0.0, False      # slow / broken upstream, like octo-fiesta on a new track
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -327,6 +328,14 @@ class FakeSubsonic:
                     off, n = int(q.get("songOffset", 0)), int(q.get("songCount", 20))
                     return self.reply({"status": "ok", "searchResult3": {"song": hits[off:off + n]}})
                 if ep == "download":
+                    time.sleep(outer.download_delay)
+                    if outer.download_fail:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "audio/mpeg")
+                        self.send_header("Content-Length", "100000")
+                        self.end_headers()
+                        self.wfile.write(b"half")
+                        return self.wfile.flush()               # then closes: a short body
                     body = b"AUDIO" * 1000 + q["id"].encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "audio/mpeg")
@@ -456,6 +465,128 @@ class SubsonicTest(unittest.TestCase):
         self.assertEqual(subsonic.strip_query_artist("Jay Chou, QingTian ", "qing tian"), "Jay Chou")
         self.assertEqual(subsonic.strip_query_artist("A, B", "b"), "A")
         self.assertEqual(subsonic.strip_query_artist("qingtian", "qingtian"), "qingtian")
+
+
+class SlowSourceTest(unittest.TestCase):
+    """/original and /main (hold_mode off) while a Subsonic source is slow to give the file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.fake = FakeSubsonic([sub_song(1, "Slow", "Singer")])
+        st = {"sources": [{"name": "nav", "type": "subsonic", "url": self.fake.url, "user": "u", "password": "pw",
+                           "staging": str(root / "staging")}],
+              "cache_dir": str(root / "cache"), "data_dir": str(root / "data"), "format": "mp3", "scan_interval_s": 300,
+              "full_scan_hours": 24, "pinyin_file": "", "token": "", "hold_mode": "off", "original_url": False,
+              "keepalive_grace_s": 0.2, "keepalive_s": 0.1}
+        (root / "cache").mkdir()
+        (root / "data").mkdir()
+        index = service.Index(root / "data" / "index.sqlite")
+        srcs = service.make_sources(st)
+        for x in srcs:
+            x.bind(index, service.Pinyin())
+        self.mgr = service.SourceManager(srcs, index)
+        self.mgr.scan(full=True, wait=True)
+        self.cat = service.Catalog(index, self.mgr.sources, root / "cache", "mp3")
+        self.sid = self.cat.all()[0].id
+        self.staged = root / "data" / "staging" / "nav"
+
+        class J:                                                # /main with hold off still asks for a job; none is needed here
+            jobs = {}
+
+            def ensure(self, song, priority=5):
+                return None
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), service.make_handler(self.cat, J(), None, self.mgr, st))
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def expected(self):
+        return b"AUDIO" * 1000 + b"s1"
+
+    def test_first_byte_comes_before_upstream_finishes_and_content_is_identical(self):
+        import http.client
+        self.fake.download_delay = 1.5
+        for what in ("original", "main"):
+            for f in self.staged.glob("*"):
+                f.unlink()
+            t0 = time.time()
+            with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sk:
+                sk.sendall(("GET /song/%s/%s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % (self.sid, what)).encode())
+                head = sk.recv(4096)
+                first = time.time() - t0
+                self.assertIn(b"200", head.split(b"\r\n")[0])
+                self.assertLess(first, 1.2, what)                # headers (and keepalive) well before the 1.5 s upstream
+                self.assertFalse(list(self.staged.glob("*.mp3")), "not staged yet")
+            time.sleep(2.5)                                      # let the abandoned download finish, then start clean
+            for f in self.staged.glob("*"):
+                f.unlink()
+            self.fake.download_delay = 1.0
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            c.request("GET", "/song/%s/%s" % (self.sid, what), headers={"Range": "bytes=10-20"})
+            body = c.getresponse().read()                        # a Range is answered in full while the source is slow
+            self.assertEqual(body, self.expected(), what)
+            self.assertEqual(len(list(self.staged.glob("*.mp3"))), 1)
+            self.fake.download_delay = 1.5
+
+    def test_idle_gaps_stay_short_while_waiting(self):
+        self.fake.download_delay = 1.0
+        gaps, last = [], None
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sk:
+            sk.sendall(("GET /song/%s/original HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % self.sid).encode())
+            last = time.time()
+            while True:
+                data = sk.recv(1 << 16)
+                if not data:
+                    break
+                gaps.append(time.time() - last)
+                last = time.time()
+        self.assertGreater(len(gaps), 3)
+        self.assertLess(max(gaps), 0.6)
+
+    def test_fast_source_is_a_plain_response_with_length_and_range(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/song/%s/original" % self.sid)
+        r = c.getresponse()
+        self.assertEqual(r.getheader("Content-Length"), str(len(self.expected())))
+        self.assertEqual(r.read(), self.expected())
+        c.request("GET", "/song/%s/original" % self.sid, headers={"Range": "bytes=0-4"})
+        r = c.getresponse()
+        self.assertEqual((r.status, r.read()), (206, b"AUDIO"))
+
+    def test_failed_upstream_leaves_no_partial_file_and_the_client_sees_an_error(self):
+        import http.client
+        self.fake.download_fail = True
+        self.fake.download_delay = 0.6                            # slow, so the response has already started
+        raw = b""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sk:
+            sk.sendall(("GET /song/%s/original HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" % self.sid).encode())
+            while True:
+                data = sk.recv(1 << 16)
+                if not data:
+                    break
+                raw += data
+        head, _, body = raw.partition(b"\r\n\r\n")
+        self.assertIn(b"200", head)
+        self.assertGreater(len(body), 0)
+        self.assertEqual(body.strip(b"0"), b"")                   # only keepalive zeros: no data, and no clean chunked end
+        self.assertEqual(list(self.staged.glob("*")), [])
+        self.fake.download_delay = 0.0                            # and a quick failure is a clean 502
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/song/%s/original" % self.sid)
+        self.assertEqual(c.getresponse().status, 502)
+        self.assertEqual(list(self.staged.glob("*")), [])
+        self.fake.download_fail = False                           # a later try works
+        c.close()
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", "/song/%s/original" % self.sid)
+        self.assertEqual(c.getresponse().read(), self.expected())
 
 
 class HoldTest(unittest.TestCase):

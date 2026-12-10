@@ -309,6 +309,23 @@ HTTP 介面（`127.0.0.1:8099`）。兩者都包成同一個介面，上層邏�
 
 > ⚠️ 瀏覽器模式（`player: browser`）播不了 `.ts`，雲端歌請用 mpv 或 VLC 模式。
 
+## 八點七、云点播（YouTube 資料源，可開關）
+
+手機頁底部的「云点播」分頁：搜尋 YouTube → 點歌 → 電腦用 **yt-dlp** 下載到 `songs\` → 自動進已點清單，
+之後跟本地歌曲一樣由 mpv 播放（下載過的歌之後就是本地歌，重點不會重抓）。
+
+- **開關**：分頁最上面的開關即時生效，並寫回 `config.json` 的 `youtube.enabled`（預設 **關**）。
+  關閉時所有 `/api/v1/youtube/*` 回 403（`status`、`enabled` 除外）。
+- **yt-dlp**：放到 `windows\yt-dlp\yt-dlp.exe`，或裝在 PATH 裡。要合併 1080p 以下的影音分離串流還需要 **ffmpeg**
+  （同樣放 PATH）；沒有 ffmpeg 時 yt-dlp 會退回單檔格式（畫質較低），照樣能播。
+- 設定（`config.json` → `youtube`）：`enabled`、`ytDlpPath`、`maxResults`（搜尋筆數）、
+  `maxHeight`（最大畫面高度，預設 720）、`format`（自訂 `-f`，設了就蓋過 maxHeight）、
+  `searchSuffix`（搜尋時自動附加的字，預設 `KTV`，想搜原版 MV 就清空）。
+- 檔名：`<頻道> - <標題>.mp4`；影片 id → 檔名對照存在 `data\youtube-index.json`。
+- API：`GET /api/v1/youtube/status`、`POST /api/v1/youtube/enabled {enabled}`、
+  `GET /api/v1/youtube/search?q=`、`POST /api/v1/youtube/order {id,title,channel}`、`GET /api/v1/youtube/jobs`。
+- 目前只有 Windows 播放端有這個分頁，Android 版沒有。
+
 ## 九、HTTP API
 
 播放端刻意跟 Android 版的 `LocalRemoteServer` 對齊，所以手機頁可以直接共用。

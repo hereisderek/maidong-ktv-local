@@ -100,13 +100,26 @@
         <button id="localMore" class="more hidden">加载更多</button>
       </section>
 
+      <section id="youtube" class="page">
+        <div class="page-heading"><div><p>CLOUD VOD</p><h2>云点播</h2></div><span id="ytSummary">YouTube</span></div>
+        <div class="yt-switch glass-card">
+          <div><b>YouTube 数据源</b><small id="ytHint">开启后可搜索 YouTube 并点播</small></div>
+          <button type="button" id="ytToggle" class="yt-toggle" role="switch" aria-checked="false" aria-label="YouTube 开关"><i></i></button>
+        </div>
+        <div id="ytBody" class="hidden">
+          <form id="ytForm" class="search-box"><span class="search-icon"></span><input id="ytQuery" autocomplete="off" placeholder="搜索 YouTube 歌曲 / 歌手"><button type="submit">搜索</button></form>
+          <div class="block-title"><h3>搜索结果</h3><span id="ytCount"></span></div>
+          <div id="ytResults" class="list"></div>
+        </div>
+      </section>
+
       <section id="queue" class="page">
         <div class="page-heading queue-heading"><div><p>PLAY QUEUE</p><h2>已点歌单</h2></div><span id="queueCount">0 首</span></div>
         <div class="queue-tip"><span>i</span>置顶歌曲将排在当前歌曲之后</div><div id="queueList" class="list"></div>
       </section>
     </main>
 
-    <nav><button data-page="remote" class="active"><i class="nav-remote"></i><span>遥控</span></button><button data-page="search"><i class="nav-search"></i><span>搜歌</span></button><button data-page="local"><i class="nav-local"></i><span>本地</span></button><button data-page="queue"><i class="nav-queue"></i><span>已点</span><b id="navCount" class="hidden">0</b></button></nav>
+    <nav><button data-page="remote" class="active"><i class="nav-remote"></i><span>遥控</span></button><button data-page="search"><i class="nav-search"></i><span>搜歌</span></button><button data-page="local"><i class="nav-local"></i><span>本地</span></button><button data-page="youtube"><i class="nav-youtube"></i><span>云点播</span></button><button data-page="queue"><i class="nav-queue"></i><span>已点</span><b id="navCount" class="hidden">0</b></button></nav>
   </div>
   <div id="toast"></div>
   <script src="/mobile/app.js"></script>

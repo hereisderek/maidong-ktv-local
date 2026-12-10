@@ -16,6 +16,7 @@ const { URL } = require('node:url');
 const { Library, loadT2S, isInside } = require('./lib/library');
 const { VlcPlayer } = require('./lib/player-vlc');
 const { MpvPlayer } = require('./lib/player-mpv');
+const { YouTube } = require('./lib/youtube');
 // 雲端曲庫需要 node:sqlite（Node 23.4+ 內建）。舊版 Node 上就整個功能停用，
 // 但本機播放照常 —— 不可以因為這個模組載入失敗就讓後端起不來。
 let CloudLibrary = null;
@@ -751,6 +752,94 @@ function startCloudOrder(song) {
   return job;
 }
 
+// ── YouTube 資料源（yt-dlp 搜尋 → 下載 → 存進 songs\ → 進佇列）──────────
+// 開關存在 config.json 的 youtube.enabled，手機「云点播」頁可以直接切換（即時生效、不用重開）。
+const YT_CONFIG = CONFIG.youtube || {};
+const youtube = new YouTube({
+  root: ROOT, ytDlpPath: YT_CONFIG.ytDlpPath || 'yt-dlp\\yt-dlp.exe',
+  maxHeight: YT_CONFIG.maxHeight || 720, format: YT_CONFIG.format || '',
+});
+let youtubeEnabled = YT_CONFIG.enabled === true;
+console.log(`[youtube] ${youtubeEnabled ? 'enabled' : 'disabled'}, yt-dlp ${youtube.available ? 'found' : 'NOT found'}`);
+
+function setYoutubeEnabled(enabled) {
+  youtubeEnabled = !!enabled;
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    raw.youtube = { ...(raw.youtube || {}), enabled: youtubeEnabled };
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(raw, null, 2), 'utf8');
+  } catch (error) {
+    console.error('[youtube] cannot persist setting:', error.message);
+  }
+}
+
+// 影片 id → 已下載的檔名（相對 songs\），點第二次直接進佇列、不重抓
+const YT_INDEX_FILE = path.join(DATA_DIR, 'youtube-index.json');
+function loadYtIndex() {
+  try { return JSON.parse(fs.readFileSync(YT_INDEX_FILE, 'utf8')); } catch (_) { return {}; }
+}
+function saveYtIndex(index) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(YT_INDEX_FILE, JSON.stringify(index, null, 2), 'utf8');
+  } catch (error) { console.error('[youtube] cannot save index:', error.message); }
+}
+
+const youtubeJobs = new Map();
+let youtubeJobSeq = 0;
+
+function startYoutubeOrder({ id, title, channel }) {
+  const job = {
+    id: `y${++youtubeJobSeq}`, videoId: id, title, singer: channel || 'YouTube',
+    status: 'downloading', progress: 0, startedAt: Date.now(),
+  };
+  youtubeJobs.set(job.id, job);
+  while (youtubeJobs.size > 20) youtubeJobs.delete(youtubeJobs.keys().next().value);
+
+  (async () => {
+    try {
+      const index = loadYtIndex();
+      let local = null;
+      if (index[id]) {
+        library.scan();
+        local = library.get('local:' + index[id]);
+      }
+      if (!local) {
+        // 先用 yt-<id> 這個暫名下載，完成後改成「頻道 - 標題」（檔名裡的「_」會被曲庫當版本標記，要換掉）
+        const tmpBase = `yt-${id}`;
+        const downloaded = await youtube.download(id, CLOUD_DOWNLOAD_DIR, tmpBase, {
+          onProgress: (pct) => { job.progress = pct; },
+        });
+        const clean = (text) => String(text || '').replace(/[\\/:*?"<>|\r\n_]/g, ' ').replace(/\s+/g, ' ').trim();
+        const base = `${clean(channel) || 'YouTube'} - ${clean(title) || id}`.slice(0, 120).trim();
+        const ext = path.extname(downloaded);
+        let dest = path.join(CLOUD_DOWNLOAD_DIR, base + ext);
+        for (let n = 2; fs.existsSync(dest) && dest !== downloaded; n++) {
+          dest = path.join(CLOUD_DOWNLOAD_DIR, `${base} (${n})${ext}`);
+        }
+        if (dest !== downloaded) fs.renameSync(downloaded, dest);
+        library.scan();
+        const rel = path.relative(CLOUD_DOWNLOAD_DIR, dest).split(path.sep).join('/');
+        local = library.get('local:' + rel);
+        if (!local) throw new Error('downloaded file not indexed');
+        index[id] = rel;
+        saveYtIndex(index);
+      }
+      job.progress = 100;
+      job.queueSize = await enqueueSong(local);
+      job.status = 'done';
+      console.log(`[youtube] ordered ${local.title}`);
+    } catch (error) {
+      job.status = 'failed';
+      job.error = error.message;
+      console.error('[youtube] order failed:', error.message);
+    } finally {
+      job.finishedAt = Date.now();
+    }
+  })();
+  return job;
+}
+
 // ── HTTP ────────────────────────────────────────────────────────────────
 function json(res, data, status = 200) {
   const body = JSON.stringify(data);
@@ -933,6 +1022,45 @@ async function handleApi(req, res, url) {
     if (!song) return json(res, { ok: false, error: 'song not found' }, 404);
     const job = startCloudOrder(song);
     return json(res, { ok: true, job });
+  }
+
+  // ── YouTube（云点播）──────────────────────────────────────────────────
+  if (pathname === '/api/v1/youtube/status' && req.method === 'GET') {
+    return json(res, { ok: true, enabled: youtubeEnabled, available: youtube.available });
+  }
+  if (pathname === '/api/v1/youtube/enabled' && req.method === 'POST') {
+    const body = await readBody(req);
+    setYoutubeEnabled(body.enabled === true);
+    console.log(`[youtube] ${youtubeEnabled ? 'enabled' : 'disabled'} by remote`);
+    return json(res, { ok: true, enabled: youtubeEnabled, available: youtube.available });
+  }
+  if (pathname.startsWith('/api/v1/youtube/') && !youtubeEnabled) {
+    return json(res, { ok: false, error: 'YouTube 云点播已关闭' }, 403);
+  }
+  if (pathname === '/api/v1/youtube/search' && req.method === 'GET') {
+    const keyword = (q.get('q') || '').trim();
+    if (!keyword) return json(res, { ok: true, songs: [] });
+    if (!youtube.available) return json(res, { ok: false, error: '找不到 yt-dlp，请放到 yt-dlp\\yt-dlp.exe' }, 503);
+    try {
+      const suffix = String(YT_CONFIG.searchSuffix || '').trim();
+      const songs = await youtube.search(suffix ? `${keyword} ${suffix}` : keyword, YT_CONFIG.maxResults || 15);
+      return json(res, { ok: true, songs });
+    } catch (error) {
+      return json(res, { ok: false, error: error.message }, 502);
+    }
+  }
+  if (pathname === '/api/v1/youtube/order' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (!YouTube.isVideoId(body.id)) return json(res, { ok: false, error: 'invalid video id' }, 400);
+    if (!youtube.available) return json(res, { ok: false, error: '找不到 yt-dlp' }, 503);
+    const running = [...youtubeJobs.values()].find((j) => j.videoId === body.id && j.status === 'downloading');
+    const job = running || startYoutubeOrder({
+      id: body.id, title: String(body.title || '').slice(0, 200), channel: String(body.channel || '').slice(0, 100),
+    });
+    return json(res, { ok: true, job });
+  }
+  if (pathname === '/api/v1/youtube/jobs' && req.method === 'GET') {
+    return json(res, { ok: true, jobs: [...youtubeJobs.values()] });
   }
 
   if (pathname === '/api/v1/cloud/jobs' && req.method === 'GET') {

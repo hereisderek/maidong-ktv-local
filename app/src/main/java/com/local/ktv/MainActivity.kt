@@ -725,6 +725,7 @@ class MainActivity : AppCompatActivity() {
                         showHomePage()
                         if (usedOldDatabase && bootstrapError != null) toast("曲库更新失败，已使用本地曲库")
                         if (catalogRefreshPending) refreshCurrentCatalogPage()
+                        CatalogAutoSync.start(prefs()?.getString(KEY_CATALOG_URL, ""), library) { main.post { remoteSearchCache.clear() } }
                         // 启动自动随机播放: 仅当启动时无恢复播放/空队列且允许顺序播放时触发一次。
                         if (startupRandomPending) {
                             startupRandomPending = false
@@ -9091,7 +9092,7 @@ class MainActivity : AppCompatActivity() {
             downloads.asSequence().map { it.song }
                 .plus(library.allSongs().asSequence())
                 .forEach { song ->
-                if (song.hasLocalFile() || isDownloaded(song)) {
+                if (song.remote || song.hasLocalFile() || isDownloaded(song)) { // fork: list network-catalog songs
                     localSongs.getOrPut(stableId(song)) { song }
                 }
             }

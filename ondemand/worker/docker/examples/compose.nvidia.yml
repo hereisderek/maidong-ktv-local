@@ -1,0 +1,16 @@
+# Linux or Windows (Docker Desktop + WSL2) with an NVIDIA GPU. Needs the NVIDIA container toolkit.
+services:
+  worker:
+    image: ghcr.io/hereisderek/maidong-worker:cuda
+    build: {context: ../.., target: cuda}
+    restart: unless-stopped
+    ports: ["8780:8780"]
+    environment:
+      WORKER_TOKEN: change-me
+      WORKER_RESERVE_VRAM_MB: "1024"   # keep room for games or a desktop on the same GPU
+    volumes: ["worker-data:/data"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+volumes: {worker-data: {}}

@@ -1,0 +1,18 @@
+# The catalog service with several sources and workers, set in a JSON file instead of environment variables.
+#   1. cp ondemand/service/service.example.json service.json   and edit it (it holds passwords: keep it out of git)
+#   2. docker compose -f compose.service-config.yml up -d
+# Environment variables beat the file, so do not also set WORKER_URL / CACHE_DIR here unless you mean to override it.
+services:
+  service:
+    image: ghcr.io/hereisderek/maidong-service:latest   # or build: {context: ../../../service}
+    ports: ["8080:8080"]
+    environment:
+      SERVICE_CONFIG: /config/service.json
+      # SERVICE_LOG: info                                # off by default
+    volumes:
+      - ./service.json:/config/service.json:ro
+      - /srv/music:/music:ro                             # the "local" source in the file
+      - /srv/music-instrumentals:/cache
+      - service-data:/data
+    restart: unless-stopped
+volumes: {service-data: {}}

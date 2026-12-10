@@ -1,0 +1,18 @@
+# Service on a small always-on box (NAS, LXC); the worker on a stronger PC elsewhere on the network.
+# Run THIS file on the always-on box. It has no worker; the worker runs on the PC with one of:
+#   Windows GPU PC:   docker run -d --gpus all -p 8780:8780 -e WORKER_TOKEN=change-me -v worker-data:/data maidong-worker:cuda
+#   Mac / other:      python worker.py --config worker.json     (see README)
+# The service tries the address in order: IP, hostname, Tailscale name (set it in the server setting).
+name: maidong
+services:
+  service:
+    image: ghcr.io/hereisderek/maidong-service:latest   # or build: {context: ../../../service}
+    restart: unless-stopped
+    environment:
+      WORKER_URL: "http://192.168.1.50:8780"           # the PC's IP:port; hostname or Tailscale name also work
+      WORKER_TOKEN: change-me
+      MUSIC_DIR: /music
+      CACHE_DIR: /cache
+    volumes: ["/srv/music:/music:ro", "/srv/music-instrumentals:/cache", "service-data:/data"]
+    ports: ["8080:8080"]
+volumes: {service-data: {}}

@@ -1,0 +1,23 @@
+{
+  "host": "0.0.0.0",
+  "port": 8780,
+  "data_dir": "/data",
+  "model_dir": "/data/models",
+  "parallel": "auto",
+  "reserve_mem_mb": 1024,
+  "default_model": "best",
+  "chains": {
+    "best":    ["roformer", "mdx-hq", "mdx-hq-ov-gpu", "mdx-hq-cpu"],
+    "fast":    ["mdx-hq", "mdx-hq-ov-gpu", "mdx-hq-cpu"],
+    "karaoke": ["karaoke", "karaoke-cpu"]
+  },
+  "models": {
+    "roformer":      {"backend": "audio-separator", "model": "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "device": "cuda"},
+    "mdx-hq":        {"backend": "audio-separator", "model": "UVR-MDX-NET-Inst_HQ_3.onnx", "device": "cuda"},
+    "mdx-hq-ov-gpu": {"backend": "audio-separator", "model": "UVR-MDX-NET-Inst_HQ_3.onnx", "device": "openvino-gpu"},
+    "mdx-hq-cpu":    {"backend": "audio-separator", "model": "UVR-MDX-NET-Inst_HQ_3.onnx", "device": "cpu"},
+    "karaoke":       {"backend": "audio-separator", "model": "UVR_MDXNET_KARA_2.onnx", "device": "cuda"},
+    "karaoke-cpu":   {"backend": "audio-separator", "model": "UVR_MDXNET_KARA_2.onnx", "device": "cpu"},
+    "demucs":        {"backend": "demucs", "model": "htdemucs", "device": "cpu"}
+  }
+}

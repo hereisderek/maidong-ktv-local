@@ -1,0 +1,29 @@
+{
+  "sources": [
+    {"name": "local", "type": "local",    "path": "/music"},
+    {"name": "navi",  "type": "subsonic", "url": "http://navidrome:4533", "user": "YOUR_USER", "password": "YOUR_PASSWORD"},
+    {"name": "octo",  "type": "subsonic", "url": "https://octo.example.org", "api_key": "YOUR_KEY", "search_only": true}
+  ],
+
+  "workers": [
+    {"name": "pc",  "urls": ["192.168.1.50:8780", "pc.lan:8780", "pc.tailnet.ts.net:8780"], "token": "WORKER_TOKEN"},
+    {"name": "mac", "urls": ["mac.lan:8780"], "token": "WORKER_TOKEN"}
+  ],
+
+  "cache_dir": "/cache",
+  "data_dir": "/data",
+  "hold_mode": "pace",
+  "model": "",
+  "format": "mp3",
+  "bitrate": "256k",
+
+  "token": "SERVICE_TOKEN",
+  "public_url": "",
+  "port": 8080,
+
+  "scan_interval_s": 300,
+  "full_scan_hours": 24,
+  "pace_bytes": 16384,
+  "pace_interval": 5,
+  "max_uploads": 2
+}

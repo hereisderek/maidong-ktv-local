@@ -1,0 +1,45 @@
+# Catalog service AND worker on one Windows PC (Docker Desktop, WSL2 backend, NVIDIA GPU).
+# The phone/TV app talks to the service; the service talks to the worker over the compose network.
+#
+#   1. Install the current NVIDIA driver (Windows side only; WSL2 shares it) and Docker Desktop.
+#   2. Edit the three paths and the token below.
+#   3. docker compose -f compose.windows-all-in-one.yml up -d --build
+#   4. In the app's "network library" setting use  http://<this PC's LAN IP>:8080/catalog.json
+#
+# No GPU? Replace the worker image tag with :cpu and delete its `deploy:` block.
+# The `service` is ondemand/service (see its README).
+name: maidong
+services:
+  worker:
+    image: ghcr.io/hereisderek/maidong-worker:cuda     # or build: {context: ../.., target: cuda}
+    restart: unless-stopped
+    environment:
+      WORKER_TOKEN: change-me
+      WORKER_RESERVE_VRAM_MB: "1024"                   # leave room for games and the desktop
+    volumes: ["worker-data:/data"]                     # models and temporary job files
+    expose: ["8780"]                                   # reachable by the service only, not published
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+
+  service:
+    image: ghcr.io/hereisderek/maidong-service:latest   # or build: {context: ../../../service}
+    restart: unless-stopped
+    depends_on: {worker: {condition: service_healthy}}
+    environment:
+      WORKER_URL: http://worker:8780                   # compose service name; no IP needed
+      WORKER_TOKEN: change-me
+      MUSIC_DIR: /music
+      CACHE_DIR: /cache
+    volumes:
+      - "D:/Music:/music:ro"                           # your library, read only
+      - "D:/Music-instrumentals:/cache"                # converted files, next to the library
+      - service-data:/data                             # the song index (small, can be rebuilt)
+    ports: ["8080:8080"]
+
+volumes:
+  worker-data: {}
+  service-data: {}
+# The worker image has a HEALTHCHECK, so service_healthy works without extra settings.
+# Windows firewall: allow inbound TCP 8080 on the private profile so the phone can connect.

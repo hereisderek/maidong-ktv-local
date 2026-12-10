@@ -1,0 +1,170 @@
+"""Subsonic / OpenSubsonic source (Navidrome, Airsonic, octo-fiesta ...).
+
+Two modes
+  * synced (default): the library is read into the index by a scan, so it is searchable at once and survives the server
+    being down. A cheap scan asks getScanStatus and only re-reads everything when its song count or last-scan time changed.
+  * search_only: nothing is synced (octo-fiesta would have to download the whole world). live_search() asks the server for
+    matches; the service adds them to the index so they show up in the catalog.
+
+A song's audio is downloaded to a staging folder (a split needs a local file). Standard library only."""
+import hashlib
+import http.client
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+from sources import INSTR_RE, Source, guess_language, song_id
+
+log = logging.getLogger("service.subsonic")
+API = "1.16.1"
+PAGE = 500
+
+
+class SubsonicError(Exception):
+    pass
+
+
+class SubsonicSource(Source):
+    type = "subsonic"
+
+    def __init__(self, name, url, user="", password="", api_key="", search_only=False, staging="", timeout=15.0, verify=True):
+        super().__init__(name)
+        self.base = url.rstrip("/")
+        self.user, self.password, self.api_key = user, password, api_key
+        self.search_only, self.timeout = search_only, timeout
+        self.staging = Path(staging or "staging")
+        self.fetch_lock = {}
+        self.guard = threading.Lock()
+
+    # -- protocol
+    def _params(self, extra=None):
+        p = {"v": API, "c": "maidong-service", "f": "json"}
+        if self.api_key:
+            p["apiKey"] = self.api_key
+        else:
+            salt = secrets.token_hex(6)
+            p.update(u=self.user, s=salt, t=hashlib.md5((self.password + salt).encode("utf-8")).hexdigest())
+        p.update(extra or {})
+        return p
+
+    def _open(self, endpoint, extra=None, timeout=None):
+        u = urllib.parse.urlsplit(self.base + "/rest/" + endpoint)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=timeout or self.timeout)
+        conn.request("GET", u.path + "?" + urllib.parse.urlencode(self._params(extra)), headers={"User-Agent": "maidong-service"})
+        return conn, conn.getresponse()
+
+    def call(self, endpoint, **extra):
+        try:
+            conn, r = self._open(endpoint, extra)
+            data = r.read()
+            conn.close()
+        except (OSError, http.client.HTTPException) as e:
+            raise SubsonicError("%s: %s" % (self.base, e)) from e
+        if r.status != 200:
+            raise SubsonicError("HTTP %d from %s" % (r.status, endpoint))
+        try:
+            body = json.loads(data)["subsonic-response"]
+        except (ValueError, KeyError) as e:
+            raise SubsonicError("not a Subsonic answer from %s" % endpoint) from e
+        if body.get("status") != "ok":
+            err = body.get("error", {})
+            raise SubsonicError("%s (code %s)" % (err.get("message", "error"), err.get("code")))
+        return body
+
+    # -- source interface
+    def check(self):
+        t0 = time.perf_counter()
+        try:
+            body = self.call("ping")
+        except SubsonicError as e:
+            return {"ok": False, "latency_ms": round((time.perf_counter() - t0) * 1000), "detail": str(e)}
+        extra = ", search only" if self.search_only else ""
+        return {"ok": True, "latency_ms": round((time.perf_counter() - t0) * 1000),
+                "detail": "%s %s, API %s%s" % (body.get("type", "subsonic"), body.get("serverVersion", ""), body.get("version", "?"), extra)}
+
+    def _row(self, s, old=None):
+        title, singer, album = s.get("title") or "", s.get("artist") or "", s.get("album") or ""
+        suffix = s.get("suffix") or "mp3"
+        rel = s.get("path") or "%s/%s/%s - %s.%s" % (singer or "Unknown", album or "Unknown", s.get("track", 0), title, suffix)
+        pin, pin_full = self.pinyin.variants(title + " " + singer)
+        row = dict(old) if old else {}
+        row.update(id=song_id(self.name, str(s["id"])), source=self.name, rel=rel, dir=os.path.dirname(rel), ref=str(s["id"]),
+                   title=title, singer=singer, album=album, track=s.get("track"), year=s.get("year"), duration=s.get("duration"),
+                   size=s.get("size") or 0, mtime=0, lyric="", instr="", is_instr=1 if INSTR_RE.search(title) else 0, hidden=0,
+                   tags=1, language=guess_language(title + singer), pinyin=pin, pinyin_full=pin_full)
+        row.setdefault("added", time.time())
+        return row
+
+    def scan(self, full=False):
+        if self.search_only:
+            return {"skipped": "search only"}
+        status = self.call("getScanStatus").get("scanStatus", {})
+        marker = [status.get("count"), status.get("lastScan")]
+        if not full and self.index.get_meta("marker:" + self.name) == json.dumps(marker) and self.index.count(self.name):
+            return {"changed": False}
+        seen, rows, offset = set(), [], 0
+        while True:
+            res = self.call("search3", query='""', songCount=PAGE, songOffset=offset, artistCount=0, albumCount=0).get("searchResult3", {})
+            page = res.get("song", [])
+            for s in page:
+                row = self._row(s, self.index.get(song_id(self.name, str(s["id"]))))
+                rows.append(row)
+                seen.add(row["id"])
+            if len(page) < PAGE:
+                break
+            offset += PAGE
+        if not rows and self.index.count(self.name):
+            raise SubsonicError("the server returned no songs; keeping the %d already indexed" % self.index.count(self.name))
+        self.index.upsert_many(rows)
+        gone = [r["id"] for r in self.index.songs_of(self.name) if r["id"] not in seen]
+        self.index.delete(gone)
+        self.index.bump()
+        self.index.set_meta("marker:" + self.name, json.dumps(marker))
+        return {"songs": len(rows), "removed": len(gone), "changed": True}
+
+    def live_search(self, query, limit=20):
+        res = self.call("search3", query=query, songCount=limit, artistCount=0, albumCount=0).get("searchResult3", {})
+        return [self._row(s, self.index.get(song_id(self.name, str(s["id"])))) for s in res.get("song", [])]
+
+    # -- files
+    def path_of(self, song):
+        return self.staging / self.name / (song["id"] + "." + (Path(song["rel"]).suffix.lstrip(".") or "mp3"))
+
+    def fetch(self, song):
+        """Download the original into the staging folder (once; concurrent callers wait for the same download)."""
+        dest = self.path_of(song)
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        with self.guard:
+            lock = self.fetch_lock.setdefault(song["id"], threading.Lock())
+        with lock:
+            if dest.is_file() and dest.stat().st_size > 0:
+                return dest
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".part")
+            t0 = time.time()
+            try:
+                conn, r = self._open("download", {"id": song["ref"]}, timeout=60)
+                if r.status != 200 or "json" in (r.getheader("Content-Type") or ""):
+                    raise SubsonicError("download of %s failed: HTTP %d %s" % (song["ref"], r.status, r.read(200)[:200]))
+                with open(tmp, "wb") as f:
+                    while True:
+                        block = r.read(1 << 20)
+                        if not block:
+                            break
+                        f.write(block)
+                conn.close()
+                os.replace(tmp, dest)
+            except (OSError, http.client.HTTPException) as e:
+                raise SubsonicError("download of %s failed: %s" % (song["ref"], e)) from e
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+            log.info("fetched %s from %s: %d bytes in %.1fs", song["rel"], self.name, dest.stat().st_size, time.time() - t0)
+            return dest

@@ -1,4 +1,5 @@
 """The catalog: songs from the index, resolved to files through their source, plus the instrumental cache."""
+import re
 from pathlib import Path
 
 from sources import VIDEO_EXT
@@ -59,7 +60,13 @@ class Catalog:
 
     def cache_path(self, song):
         """<cache dir>/<source>/<library path without extension>.accompany.<format>"""
-        return self.cache / song.source / (str(Path(song.rel).with_suffix("")) + ".accompany." + self.fmt)
+        root = self.cache / song.source
+        p = root / (str(Path(song.rel).with_suffix("")) + ".accompany." + self.fmt)
+        try:
+            p.resolve().relative_to(root.resolve())
+        except ValueError:                      # a '..' or absolute path from remote metadata must not leave the cache
+            p = root / "_unsafe" / (re.sub(r"[^A-Za-z0-9_.-]", "_", str(song.id)) + ".accompany." + self.fmt)
+        return p
 
     def ready_path(self, song):
         """The instrumental file when it exists: a paired standalone file or the cached split."""

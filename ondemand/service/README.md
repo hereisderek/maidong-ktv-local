@@ -83,6 +83,10 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   (`/Items/<id>/Download`, else the static stream). If the server reports codecs the app cannot play (not h264/hevc with aac/mp3) or
   the container must change, the local ffmpeg converts the file; without ffmpeg that song fails with a clear message.
   Lyrics: `GET /Audio/<id>/Lyrics` (Jellyfin 10.9+) becomes LRC (`[mm:ss.xx]` when synced), cached like Subsonic lyrics; 404 = none.
+  Tested against a real Emby 4.10 server (7,202 audio items; scan 2.6 s; FLAC fetched as a server-side MP3 transcode; an mp4 h264+aac
+  fetched as is). Two options came out of that: `"item_types": ["Audio","Episode"]` (a library of downloaded videos is typed
+  Episode or Video, not MusicVideo) and `"exclude_paths": ["/library.old/"]` (items whose server-side Path contains one of these
+  strings are skipped; a folder whose files are gone answers 404/500 on every fetch). Excluded items do not force a full rescan.
 * **search_only** (octo-fiesta): nothing is synced. `GET /api/search?q=` asks the server and adds the matches to the index, so
   they appear in the catalog and can be played.
   octo appends the search text to the artist of external hits (`Jay Chou, qingtian`); trailing artist parts equal to the

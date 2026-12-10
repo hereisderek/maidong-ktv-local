@@ -665,6 +665,25 @@ class JellyfinTest(unittest.TestCase):
         self.fake.stop()
         self.tmp.cleanup()
 
+    def test_exclude_paths_and_item_types_choose_what_is_listed(self):
+        stale = jf_item(20, "Gone", "Old")
+        stale["Path"] = "/media/library.old/Old/Gone.mp3"
+        ep = jf_item(21, "Lecture", "Channel", ext="mp4", kind="Episode")
+        ep["MediaType"] = "Video"
+        self.fake.items += [stale, ep]
+        plain = self.make()
+        plain.scan(full=True)
+        titles = {r["title"] for r in self.index.songs_of("jf")}
+        self.assertIn("Gone", titles)                            # default: Audio and MusicVideo, nothing excluded
+        self.assertNotIn("Lecture", titles)
+        src = self.make(item_types=["Audio", "Episode"], exclude_paths=["/library.old/"])
+        src.scan(full=True)
+        rows = {r["title"]: r for r in self.index.songs_of("jf")}
+        self.assertNotIn("Gone", rows)                           # the excluded path is dropped, and removed from the index
+        self.assertTrue(rows["Lecture"]["rel"].endswith(".mp4"))
+        self.assertEqual(src.scan(full=False), {"changed": False})   # exclusions do not force a rescan every time
+        self.assertNotIn("Gone", [s["title"] for s in src.live_search("Gone")])
+
     def row(self, i):
         return self.index.get(sources.song_id("jf", "id%d" % i))
 

@@ -60,13 +60,18 @@ class JellyfinSource(Source):
     type = "jellyfin"
 
     def __init__(self, name, url, api_key="", user="", password="", flavor="jellyfin", video=True, search_only=False, staging="",
-                 timeout=15.0, transcode="mp3", transcode_bitrate=256):
+                 timeout=15.0, transcode="mp3", transcode_bitrate=256, item_types=None, exclude_paths=None):
         super().__init__(name)
         flavor = (flavor or "jellyfin").lower()
         if flavor not in ("jellyfin", "emby"):
             raise ValueError("source %r: flavor must be jellyfin or emby" % name)
         self.flavor, self.video, self.search_only, self.timeout = flavor, bool(video), bool(search_only), timeout
         self.transcode, self.transcode_bitrate = (transcode or "").lower().lstrip("."), int(transcode_bitrate)
+        # item_types: Emby/Jellyfin item types to list (default Audio[,MusicVideo]); a library of downloaded videos is often
+        # typed Episode or Video. exclude_paths: items whose server-side Path contains one of these strings are skipped
+        # (stale folders whose files no longer exist answer 404/500 on every fetch).
+        self.item_types = [t.strip() for t in ([item_types] if isinstance(item_types, str) else (item_types or [])) if t.strip()]
+        self.exclude_paths = [p for p in ([exclude_paths] if isinstance(exclude_paths, str) else (exclude_paths or [])) if p]
         base = url.rstrip("/")
         if flavor == "emby" and not base.endswith("/emby"):
             base += "/emby"                                   # Emby serves its API below /emby
@@ -80,7 +85,13 @@ class JellyfinSource(Source):
     # -- protocol
     @property
     def types(self):
+        if self.item_types:
+            return ",".join(self.item_types)
         return "Audio,MusicVideo" if self.video else "Audio"
+
+    def _kept(self, it):
+        path = it.get("Path") or ""
+        return not any(p in path for p in self.exclude_paths)
 
     def _ident(self):
         return 'Client="%s", Device="service", DeviceId="%s-%s", Version="1"' % (CLIENT, CLIENT, self.name)
@@ -227,6 +238,8 @@ class JellyfinSource(Source):
             body, _ = self._items(StartIndex=start, Limit=PAGE, SortBy="SortName,Id", EnableTotalRecordCount="false")
             page = body.get("Items", [])
             for it in page:
+                if not self._kept(it):
+                    continue
                 row = self._row(it, self.index.get(song_id(self.name, str(it["Id"]))))
                 rows.append(row)
                 seen.add(row["id"])
@@ -239,12 +252,12 @@ class JellyfinSource(Source):
         gone = [r["id"] for r in self.index.songs_of(self.name) if r["id"] not in seen]
         self.index.delete(gone)
         self.index.bump()
-        self.index.set_meta(key, json.dumps({"types": self.types, "count": len(rows), "ts": stamp}))
+        self.index.set_meta(key, json.dumps({"types": self.types, "count": total, "ts": stamp}))
         return {"songs": len(rows), "removed": len(gone), "changed": True}
 
     def live_search(self, query, limit=20):
         body, _ = self._items(SearchTerm=query, Limit=limit)
-        return [self._row(it, self.index.get(song_id(self.name, str(it["Id"])))) for it in body.get("Items", [])]
+        return [self._row(it, self.index.get(song_id(self.name, str(it["Id"])))) for it in body.get("Items", []) if self._kept(it)]
 
     # -- files
     def _video_of(self, song):

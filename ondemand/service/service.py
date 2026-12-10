@@ -732,7 +732,8 @@ def make_sources(settings):
             out.append(JellyfinSource(c["name"], c["url"], api_key=c.get("api_key", ""), user=c.get("user", ""), password=c.get("password", ""),
                                       flavor=c.get("flavor", "jellyfin"), video=c.get("video", True), search_only=bool(c.get("search_only")),
                                       staging=str(Path(settings["data_dir"]) / "staging"), transcode=c.get("transcode", "mp3"),
-                                      transcode_bitrate=c.get("transcode_bitrate", 256)))
+                                      transcode_bitrate=c.get("transcode_bitrate", 256), item_types=c.get("item_types"),
+                                      exclude_paths=c.get("exclude_paths")))
         else:
             raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]

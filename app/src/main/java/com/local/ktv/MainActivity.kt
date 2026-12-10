@@ -6796,15 +6796,26 @@ class MainActivity : AppCompatActivity() {
         input.setSingleLine(true)
         input.setText(prefs()!!.getString(KEY_CATALOG_URL, ""))
         input.setHint("http://你的服务器/catalog.json")
+        val tokenInput = EditText(this).apply {
+            setSingleLine(true)
+            setText(prefs()!!.getString(KEY_ONDEMAND_TOKEN, ""))
+            hint = "云点播服务令牌（可留空）"
+        }
         AlertDialog.Builder(this)
             .setTitle("网络曲库源")
             .setMessage("JSON: [{\"title\":\"歌名\",\"singer\":\"歌手\",\"category\":\"分类\",\"url\":\"http://.../song.mp4\"}]")
-            .setView(input)
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), 0, dp(20), 0)
+                addView(input)
+                addView(tokenInput) // fork: token for the on-demand service's /api/* (云点播 search); empty when the service has none
+            })
             .setPositiveButton(
                 "保存并同步",
                 DialogInterface.OnClickListener { d: DialogInterface?, w: Int ->
                     prefs()!!.edit()
                         .putString(KEY_CATALOG_URL, input.getText().toString().trim { it <= ' ' })
+                        .putString(KEY_ONDEMAND_TOKEN, tokenInput.text.toString().trim())
                         .apply()
                     fetchCatalog()
                 })
@@ -8007,6 +8018,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** fork: 云点播 tab. The two category chips switch YouTube on and off (saved in prefs); the search box queries the on-demand service. */
+    private fun showOnDemandPage() {
+        searchScope = "ondemand"
+        activeSearchQuery = ""
+        setSearchText("")
+        currentTabIndex = 11
+        showSubPageShell("主页 / 云点播")
+        setupTabs()
+        keyboardArea?.visibility = View.VISIBLE
+        browseMode = "ondemand"
+        browseParam = ""
+        browsePage = 0
+        currentCategories.clear()
+        currentCategories.add("YouTube 开启")
+        currentCategories.add("YouTube 关闭")
+        currentCategoryIndex = if (prefs()?.getBoolean(KEY_ONDEMAND_YOUTUBE, false) == true) 0 else 1
+        searchLanguage = "全部"
+        updateCategories()
+        loadOnDemandPage()
+    }
+
+    private fun loadOnDemandPage() {
+        browseMode = "ondemand"
+        val query = activeSearchQuery.trim()
+        val enabled = prefs()?.getBoolean(KEY_ONDEMAND_YOUTUBE, false) == true
+        val requestVersion = ++browseRequestVersion
+        fun show(title: String, songs: List<Song>) = main.post {
+            if (requestVersion != browseRequestVersion || browseMode != "ondemand") return@post
+            listTitle?.text = title
+            browseTotalCount = songs.size
+            browseTotalPages = 1
+            visibleSongs.clear()
+            visibleSongs.addAll(songs)
+            renderSongList()
+            updatePageInfo()
+        }
+        when {
+            !enabled -> show("云点播：YouTube 已关闭，选上方「YouTube 开启」", emptyList())
+            query.isEmpty() -> show("云点播：输入歌名搜索 YouTube", emptyList())
+            else -> {
+                show("正在搜索 YouTube：$query", emptyList())
+                val catalogUrl = prefs()?.getString(KEY_CATALOG_URL, "")
+                val token = prefs()?.getString(KEY_ONDEMAND_TOKEN, "")
+                io.execute {
+                    try {
+                        val songs = OnDemandSearch.search(catalogUrl, token, query)
+                        show(if (songs.isEmpty()) "YouTube 没有找到：$query" else "YouTube 搜索结果：$query", songs)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "on-demand search failed: ${e.message}")
+                        show("云点播搜索失败：${e.message}", emptyList())
+                    }
+                }
+            }
+        }
+    }
+
     private fun showAllSongsPage() {
         showSearchPage()
     }
@@ -8170,8 +8237,8 @@ class MainActivity : AppCompatActivity() {
             tabContainer!!.setVisibility(View.GONE)
             return
         } else {
-            tabs = arrayOf<String>("全网", "本地")
-            targets = intArrayOf(0, 10)
+            tabs = arrayOf<String>("全网", "本地", "云点播") // fork: 云点播 = YouTube via the on-demand service
+            targets = intArrayOf(0, 10, 11)
         }
         tabContainer!!.setVisibility(View.VISIBLE)
 
@@ -8198,6 +8265,7 @@ class MainActivity : AppCompatActivity() {
                     7 -> loadFavorites()
                     8 -> showSettingsPage()
                     10 -> showLocalPage()
+                    11 -> showOnDemandPage()
                 }
             }
         }
@@ -10098,6 +10166,13 @@ class MainActivity : AppCompatActivity() {
                         loadLocalCatalogPage()
                         return@OnClickListener
                     }
+
+                    11 -> { // fork: the two chips are the YouTube on/off switch
+                        prefs()?.edit()?.putBoolean(KEY_ONDEMAND_YOUTUBE, index == 0)?.apply()
+                        browsePage = 0
+                        loadOnDemandPage()
+                        return@OnClickListener
+                    }
                 }
                 browsePage = 0
                 loadBrowsePage()
@@ -10137,6 +10212,7 @@ class MainActivity : AppCompatActivity() {
             }
             "playlist" -> loadCategoryPlaylistPage(query)
             "local" -> loadLocalCatalogPage()
+            "ondemand" -> loadOnDemandPage()
             "singer_songs" -> {
                 browseMode = if (query.isEmpty()) "singer_id" else "singer_id_search"
                 browseParam = searchContextId
@@ -10582,6 +10658,7 @@ class MainActivity : AppCompatActivity() {
         when (browseMode) {
             "singer_list" -> loadSingerList(browseParam, activeSearchQuery)
             "local" -> loadLocalCatalogPage()
+            "ondemand" -> loadOnDemandPage()
             "category_list" -> loadCategoryPlaylistPage(activeSearchQuery)
             "tag_group" -> loadTagGroupPage(browseParam.orEmpty())
             "keyword_playlist" -> showKeywordPlaylistPage(browseParam.orEmpty())
@@ -11335,6 +11412,8 @@ class MainActivity : AppCompatActivity() {
         private val DIVIDER = Color.argb(80, 241, 241, 241)
         private const val PREFS = "ktv"
         private const val KEY_CATALOG_URL = "catalog_url"
+        private const val KEY_ONDEMAND_YOUTUBE = "ondemand_youtube"   // fork: 云点播 YouTube switch, off by default
+        private const val KEY_ONDEMAND_TOKEN = "ondemand_token"       // fork: optional service token for /api/*
         private const val KEY_SHOW_MOBILE_QR = "show_mobile_qr"
         private const val REQUEST_MIC_PERMISSION = 12
 

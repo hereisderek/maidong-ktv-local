@@ -191,8 +191,11 @@ object SongOkDownloadManager {
         val musicNo = musicNoFromFile ?: song.id
         if (!forceRefresh) {
             song.downloadUrl?.takeIf(String::isNotBlank)?.let { cached -> return cached }
-            // fork: a restored catalog download may have lost downloadUrl but still carries the catalog url
-            if (song.remote) song.videoUrl?.takeIf(String::isNotBlank)?.let { return it }
+        }
+        // fork: a catalog song has no vendor id to refresh from; its catalog url is the only source, also on retries
+        if (song.remote) song.videoUrl?.takeIf(String::isNotBlank)?.let { url ->
+            song.downloadUrl = url
+            return url
         }
         return SongApiClient.getSongDownloadUrl(musicNo).orEmpty().also { url ->
             // 请求源 = 本次点歌实际命中的源(JS 上报); 取不到时留空。
@@ -275,6 +278,7 @@ object SongOkDownloadManager {
                 val forcedReason = forcedRetryReasons.remove(key)
                 if (manuallyCanceled.remove(key)) return
                 if (cause != EndCause.COMPLETED) {
+                    Log.w(TAG, "download of ${song.title} ended ${cause.name}, HTTP $httpResponseCode: $realCause")
                     val retryable = forcedReason != null || cause != EndCause.CANCELED
                     if (retryable && attempt < MAX_RETRY_COUNT) {
                         clearBrokenDownload(task, target)

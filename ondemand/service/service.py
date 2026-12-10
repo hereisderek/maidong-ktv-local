@@ -411,8 +411,13 @@ def make_handler(cat, jobs, pool, mgr, settings):
                     if u.path == "/api/search":
                         q = query.get("q", [""])[0]
                         base, limit = self.base_url(), int(query.get("limit", ["50"])[0])
-                        found = mgr.live_search(q) if q else {}
-                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in cat.search(q, limit)], "live": found})
+                        # type=youtube (comma separated): ask and list only sources of that type (the app's 云点播 tab)
+                        types = {t for t in query.get("type", [""])[0].split(",") if t}
+                        found = mgr.live_search(q, types=types) if q else {}
+                        hits = cat.search(q, limit * 4 if types else limit)
+                        if types:
+                            hits = [s for s in hits if s.src.type in types][:limit]
+                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in hits], "live": found})
                     if u.path == "/api/workers":
                         return self.send_json(200, {"ok": True, "workers": pool.status()})
                 if u.path == "/":

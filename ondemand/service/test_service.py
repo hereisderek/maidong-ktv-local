@@ -675,6 +675,11 @@ class YouTubeTest(unittest.TestCase):
             base = "http://127.0.0.1:%d" % server.server_address[1]
             found = json.load(urllib.request.urlopen(base + "/api/search?q=rick", timeout=30))
             self.assertEqual(found["live"], {"yt": 2})
+            only = json.load(urllib.request.urlopen(base + "/api/search?q=rick&type=youtube", timeout=30))
+            self.assertEqual(only["live"], {"yt": 2})
+            self.assertTrue(only["results"] and all("Rick" in r["singer"] or r["title"] for r in only["results"]))
+            none = json.load(urllib.request.urlopen(base + "/api/search?q=rick&type=subsonic", timeout=30))
+            self.assertEqual((none["live"], none["results"]), ({}, []))
             hit = [r for r in found["results"] if r["title"] == "Never Gonna Give You Up"][0]
             self.assertEqual(hit["singer"], "Rick Astley")
             h = urllib.request.urlopen(urllib.request.Request(base + "/song/%s/main" % hit["id"].split("/")[-1], method="HEAD"), timeout=30)

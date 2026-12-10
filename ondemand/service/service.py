@@ -208,7 +208,7 @@ def catalog_entry(song, base, with_original):
         entry["pinyin"], entry["pinyinFull"] = song.pinyin, song.pinyin_full
     if with_original:
         entry["originalUrl"] = base + q + "/original"
-    if song.lyric:
+    if getattr(song.src, "lazy_lyrics", False) or song.lyric:   # remote sources are asked on request (404 when none)
         entry["lyricUrl"] = base + q + "/lyric"
     return entry
 
@@ -712,6 +712,8 @@ def build(settings):
     sources = make_sources(settings)
     for s in sources:
         s.bind(index, pin)
+        if s.type == "subsonic":
+            s.lyrics_dir = Path(settings["cache_dir"]) / s.name / "_lyrics"
     mgr = SourceManager(sources, index, settings["scan_interval_s"], settings["full_scan_hours"])
     cat = Catalog(index, mgr.sources, settings["cache_dir"], settings["format"])
     pool = WorkerPool([Worker(w["urls"] if isinstance(w["urls"], list) else str(w["urls"]).split(","), w.get("token", ""), name=w.get("name", "worker%d" % i))

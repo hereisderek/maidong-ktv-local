@@ -40,7 +40,7 @@ that follows is then answered from the cache at once.
 
 Unverified until tested on a device: no other overall download deadline in the
 app, how the app plays and switches a FLAC main file, and whether it displays
-`.lrc` lyrics.
+`.lrc` lyrics (Subsonic sources: converted from the server's lyrics on request).
 
 ## Library facts (Saltbox, 2026-12-09)
 

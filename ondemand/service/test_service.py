@@ -304,6 +304,7 @@ class FakeSubsonic:
         from http.server import BaseHTTPRequestHandler
         self.songs, self.password, self.calls, self.scan_count = songs, password, [], len(songs)
         self.download_delay, self.download_fail = 0.0, False      # slow / broken upstream, like octo-fiesta on a new track
+        self.structured, self.plain, self.lyrics_mode = {}, {}, "ok"      # lyrics: song id -> structuredLyrics; (artist, title) -> lyrics
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -327,6 +328,20 @@ class FakeSubsonic:
                     hits = [x for x in outer.songs if term in (x["title"] + x["artist"]).lower()]
                     off, n = int(q.get("songOffset", 0)), int(q.get("songCount", 20))
                     return self.reply({"status": "ok", "searchResult3": {"song": hits[off:off + n]}})
+                if ep in ("getLyricsBySongId", "getLyrics"):
+                    if outer.lyrics_mode == "missing":
+                        return self.reply({"status": "failed", "error": {"code": 70, "message": "not found"}}) if ep == "getLyricsBySongId" \
+                            else self.reply({"status": "ok", "lyrics": {}})
+                    if outer.lyrics_mode == "http404":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    if outer.lyrics_mode == "broken":
+                        return self.reply({"status": "failed", "error": {"code": 0, "message": "boom"}})
+                    if ep == "getLyricsBySongId":
+                        found = outer.structured.get(q.get("id"))
+                        return self.reply({"status": "ok", "lyricsList": {"structuredLyrics": found or []}})
+                    return self.reply({"status": "ok", "lyrics": outer.plain.get((q.get("artist"), q.get("title")), {})})
                 if ep == "download":
                     time.sleep(outer.download_delay)
                     if outer.download_fail:
@@ -587,6 +602,101 @@ class SlowSourceTest(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.request("GET", "/song/%s/original" % self.sid)
         self.assertEqual(c.getresponse().read(), self.expected())
+
+
+class SubsonicLyricsTest(unittest.TestCase):
+    def setUp(self):
+        import index as idx
+        import pinyin as pin
+        import subsonic
+        self.sub = subsonic
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = FakeSubsonic([sub_song(1, "歌1", "歌手"), sub_song(2, "Hello", "Adele"), sub_song(3, "无词", "歌手")])
+        self.index = idx.Index(":memory:")
+        self.src = subsonic.SubsonicSource("nav", self.fake.url, user="u", password="pw", staging=self.tmp.name)
+        self.src.lyrics_dir = Path(self.tmp.name) / "lyr"
+        self.src.bind(self.index, pin.Pinyin(None))
+        self.src.scan(full=True)
+
+    def tearDown(self):
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def row(self, ref):
+        return next(r for r in self.index.songs_of("nav") if r["ref"] == ref)
+
+    def lyr_calls(self):
+        return [c[0].rsplit("/", 1)[-1] for c in self.fake.calls if "yrics" in c[0]]
+
+    def test_synced_lines_are_sorted_offset_and_multiline(self):
+        self.fake.structured["s1"] = [{"lang": "zh-hans", "synced": True, "offset": 500, "line": [
+            {"start": 65430, "value": "second"}, {"start": 1000, "value": "first\nfirst b"}, {"start": 2000, "value": "  "}, {"start": 0, "value": "zero"}]}]
+        p = self.src.lyric_path(self.row("s1"))
+        self.assertEqual(p.read_text(encoding="utf-8").splitlines(),
+                         ["[00:00.50]zero", "[00:01.50]first", "[00:01.50]first b", "[01:05.93]second"])
+
+    def test_prefers_synced_in_song_language_then_any_synced_then_unsynced(self):
+        sub = self.sub
+        lines = lambda t: [{"start": 0, "value": t}]
+        e = [{"lang": "en", "synced": True, "line": lines("en")}, {"lang": "zh-hant", "synced": True, "line": lines("hant")},
+             {"lang": "zh-hans", "synced": False, "line": lines("plain")}, {"lang": "zh-hans", "synced": True, "line": lines("hans")}]
+        self.assertEqual(sub.structured_to_lrc(sub.pick_structured(e, "国语")), "[00:00.00]hans")
+        self.assertEqual(sub.structured_to_lrc(sub.pick_structured(e, "英语")), "[00:00.00]en")
+        self.assertEqual(sub.structured_to_lrc(sub.pick_structured(e, "")), "[00:00.00]en")           # first synced
+        e2 = [{"lang": "xx", "synced": False, "line": [{"value": "a"}, {"value": "b"}]}]
+        self.assertEqual(sub.structured_to_lrc(sub.pick_structured(e2, "国语")), "a\nb")
+        self.assertIsNone(sub.pick_structured([], "国语"))
+
+    def test_unsynced_structured_is_plain_text(self):
+        self.fake.structured["s1"] = [{"synced": False, "line": [{"value": "line one"}, {"value": "line two"}]}]
+        self.assertEqual(self.src.lyric_path(self.row("s1")).read_text(encoding="utf-8").strip(), "line one\nline two")
+
+    def test_falls_back_to_legacy_get_lyrics(self):
+        self.fake.plain[("Adele", "Hello")] = {"artist": "Adele", "title": "Hello", "value": "Hello, it's me"}
+        p = self.src.lyric_path(self.row("s2"))
+        self.assertEqual(p.read_text(encoding="utf-8").strip(), "Hello, it's me")
+        self.assertEqual(self.lyr_calls(), ["getLyricsBySongId", "getLyrics"])
+
+    def test_none_gives_none_and_is_not_asked_again_at_once(self):
+        self.assertIsNone(self.src.lyric_path(self.row("s3")))
+        n = len(self.lyr_calls())
+        self.assertIsNone(self.src.lyric_path(self.row("s3")))
+        self.assertEqual(len(self.lyr_calls()), n)
+
+    def test_fetched_once_and_cached_on_disk(self):
+        self.fake.structured["s1"] = [{"synced": True, "line": [{"start": 0, "value": "x"}]}]
+        a = self.src.lyric_path(self.row("s1"))
+        n = len(self.lyr_calls())
+        self.assertEqual(self.src.lyric_path(self.row("s1")), a)
+        self.assertTrue(str(a).startswith(str(Path(self.tmp.name) / "lyr")))
+        self.assertEqual(len(self.lyr_calls()), n)
+
+    def test_errors_are_only_remembered_briefly(self):
+        self.fake.lyrics_mode = "broken"
+        self.assertIsNone(self.src.lyric_path(self.row("s1")))
+        self.fake.lyrics_mode = "ok"
+        self.fake.structured["s1"] = [{"synced": True, "line": [{"start": 0, "value": "x"}]}]
+        self.src._lyr["memo"][self.row("s1")["id"]] = time.time() - 1          # the short error TTL has run out
+        self.assertIsNotNone(self.src.lyric_path(self.row("s1")))
+        self.assertLessEqual(self.sub.LYRICS_ERROR_TTL, 60)
+
+    def test_server_without_the_endpoint_is_tolerated_and_not_hammered(self):
+        for mode in ("missing", "http404"):
+            self.fake.lyrics_mode = mode
+            if hasattr(self.src, "_lyr"):
+                del self.src._lyr
+            self.fake.calls.clear()
+            self.assertIsNone(self.src.lyric_path(self.row("s1")))
+            self.assertIsNone(self.src.lyric_path(self.row("s2")))
+            self.assertEqual(self.lyr_calls().count("getLyricsBySongId"), 1)      # second song skips the missing endpoint
+
+    def test_catalog_entry_lists_lyric_url_without_network(self):
+        import catalog
+        self.fake.calls.clear()
+        song = catalog.Song(self.row("s3"), self.src)
+        e = service.catalog_entry(song, "http://h", False)
+        self.assertTrue(e["lyricUrl"].endswith("/lyric"))
+        self.assertEqual(self.lyr_calls(), [])
 
 
 class HoldTest(unittest.TestCase):

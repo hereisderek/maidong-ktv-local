@@ -23,6 +23,9 @@ from sources import AUDIO_EXT, INSTR_RE, Source, guess_language, song_id
 log = logging.getLogger("service.subsonic")
 API = "1.16.1"
 PAGE = 500
+# The Android app plays through a trimmed ijk ffmpeg with mp3/aac(m4a) audio only: no FLAC, WAV or OGG. Songs in any other
+# format are fetched through Subsonic's own transcoder (stream?format=mp3), so the server does the work, not this service.
+APP_FORMATS = {"mp3", "aac", "m4a"}
 FETCH_TIMEOUT = 180.0          # octo-fiesta downloads an external track upstream before the first byte (about 60 s seen)
 MIME_EXT = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/flac": "flac", "audio/x-flac": "flac", "audio/mp4": "m4a",
             "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/opus": "opus", "audio/wav": "wav",
@@ -76,8 +79,10 @@ class SubsonicError(Exception):
 class SubsonicSource(Source):
     type = "subsonic"
 
-    def __init__(self, name, url, user="", password="", api_key="", search_only=False, staging="", timeout=15.0, verify=True):
+    def __init__(self, name, url, user="", password="", api_key="", search_only=False, staging="", timeout=15.0, verify=True,
+                 transcode="mp3", transcode_bitrate=256):
         super().__init__(name)
+        self.transcode, self.transcode_bitrate = (transcode or "").lower().lstrip("."), int(transcode_bitrate)
         self.base = url.rstrip("/")
         self.user, self.password, self.api_key = user, password, api_key
         self.search_only, self.timeout = search_only, timeout
@@ -186,8 +191,13 @@ class SubsonicSource(Source):
         return rows
 
     # -- files
+    def served_suffix(self, song):
+        """File extension of what this service serves: the original's, or the transcode target when the app cannot play it."""
+        orig = (Path(song["rel"]).suffix.lstrip(".") or "mp3").lower()
+        return self.transcode if self.transcode and orig not in APP_FORMATS else orig
+
     def path_of(self, song):
-        return self.staging / self.name / (song["id"] + "." + (Path(song["rel"]).suffix.lstrip(".") or "mp3"))
+        return self.staging / self.name / (song["id"] + "." + self.served_suffix(song))
 
     def fetch(self, song):
         """Download the original into the staging folder (once; concurrent callers wait for the same download)."""
@@ -203,7 +213,12 @@ class SubsonicSource(Source):
             tmp = dest.with_name(dest.name + ".part")
             t0 = time.time()
             try:
-                conn, r = self._open("download", {"id": song["ref"]}, timeout=FETCH_TIMEOUT)
+                orig = (Path(song["rel"]).suffix.lstrip(".") or "mp3").lower()
+                if self.transcode and orig not in APP_FORMATS:
+                    conn, r = self._open("stream", {"id": song["ref"], "format": self.transcode, "maxBitRate": self.transcode_bitrate},
+                                         timeout=FETCH_TIMEOUT)
+                else:
+                    conn, r = self._open("download", {"id": song["ref"]}, timeout=FETCH_TIMEOUT)
                 if r.status != 200 or "json" in (r.getheader("Content-Type") or ""):
                     raise SubsonicError("download of %s failed: HTTP %d %s" % (song["ref"], r.status, r.read(200)[:200]))
                 want, got = r.getheader("Content-Length"), 0

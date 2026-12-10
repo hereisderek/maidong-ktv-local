@@ -426,6 +426,16 @@ def make_handler(cat, jobs, pool, mgr, settings):
                 except OSError:
                     pass
 
+        def do_HEAD(self):
+            """Header-only answer (the app's downloader sends HEAD first). Never fetches or splits: the length is unknown here."""
+            self.begin()
+            parts = [urllib.parse.unquote(p) for p in urllib.parse.urlsplit(self.path).path.strip("/").split("/")]
+            ok = (len(parts) == 3 and parts[0] == "song" and cat.get(parts[1]) is not None) or parts == ["health"] or parts == ["catalog.json"]
+            self.send_response(200 if ok else 404)
+            self.send_header("Content-Type", "application/octet-stream" if len(parts) == 3 else "application/json; charset=utf-8")
+            self.send_header("Accept-Ranges", "none")
+            self.end_headers()
+
         def do_POST(self):
             self.begin()
             u = urllib.parse.urlsplit(self.path)
@@ -695,7 +705,8 @@ def make_sources(settings):
             out.append(LocalSource(c["name"], c["path"], exclude=[settings["cache_dir"]]))
         elif kind == "subsonic":
             out.append(SubsonicSource(c["name"], c["url"], user=c.get("user", ""), password=c.get("password", ""), api_key=c.get("api_key", ""),
-                                      search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging")))
+                                      search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging"),
+                                      transcode=c.get("transcode", "mp3"), transcode_bitrate=c.get("transcode_bitrate", 256)))
         else:
             raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]

@@ -62,6 +62,10 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   and re-reads everything when its song count or last-scan time changed. If the server is down or returns no songs, the songs
   already indexed stay. Auth is token + salt (`password`) or `api_key` (OpenSubsonic). The audio is downloaded to
   `<data dir>/staging` when a song is played or split.
+  Formats: the Android app plays mp3/aac/m4a only (its bundled ffmpeg has no FLAC, WAV or OGG demuxer). A song in any other format
+  is fetched through the server's own transcoder (`stream?format=mp3&maxBitRate=256`) and served as `.mp3`; the split gets that
+  MP3 too. Per source: `"transcode": "mp3"` (default; `""` turns it off) and `"transcode_bitrate": 256`.
+  `HEAD /song/<id>/<kind>` answers headers only (the app's downloader sends it first) and never starts a fetch or a job.
   Lyrics: every Subsonic song has a `lyricUrl`; the first `/song/<id>/lyric` request asks `getLyricsBySongId` (synced lines
   become `[mm:ss.xx]text`, the entry in the song's language first, then any synced, then unsynced) and then the legacy
   `getLyrics`. The result is cached as `<cache dir>/<source>/_lyrics/<id>.lrc`; no lyrics gives 404 (remembered for 1 h, a

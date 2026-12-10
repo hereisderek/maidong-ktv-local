@@ -343,6 +343,13 @@ class FakeSubsonic:
                         found = outer.structured.get(q.get("id"))
                         return self.reply({"status": "ok", "lyricsList": {"structuredLyrics": found or []}})
                     return self.reply({"status": "ok", "lyrics": outer.plain.get((q.get("artist"), q.get("title")), {})})
+                if ep == "stream":
+                    outer.streams = getattr(outer, "streams", []) + [dict(q)]
+                    body = b"MP3!" * 500 + q["id"].encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.end_headers()                          # no Content-Length: a live transcode is chunked/unsized
+                    return self.wfile.write(body)
                 if ep == "download":
                     time.sleep(outer.download_delay)
                     if outer.download_fail:
@@ -481,6 +488,56 @@ class SubsonicTest(unittest.TestCase):
         self.assertEqual(subsonic.strip_query_artist("Jay Chou, QingTian ", "qing tian"), "Jay Chou")
         self.assertEqual(subsonic.strip_query_artist("A, B", "b"), "A")
         self.assertEqual(subsonic.strip_query_artist("qingtian", "qingtian"), "qingtian")
+
+
+class AppFormatTest(unittest.TestCase):
+    """The app's ffmpeg cannot play FLAC/WAV/OGG: those songs are fetched as an MP3 transcode from the Subsonic server."""
+
+    def setUp(self):
+        import index as idx
+        import pinyin as pin
+        import subsonic
+        self.subsonic = subsonic
+        self.tmp = tempfile.TemporaryDirectory()
+        flac = sub_song(1, "Lossless", "Band")
+        flac.update(suffix="flac", path="Band/A/01 Lossless.flac")
+        self.fake = FakeSubsonic([flac, sub_song(2, "Plain", "Band")])
+        self.index = idx.Index(":memory:")
+        self.pin = pin
+
+    def tearDown(self):
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def source(self, **kw):
+        src = self.subsonic.SubsonicSource("nav", self.fake.url, user="u", password="pw", staging=self.tmp.name, **kw)
+        src.bind(self.index, self.pin.Pinyin(None))
+        src.scan(full=True)
+        return src
+
+    def test_flac_is_fetched_through_the_transcoder_and_staged_as_mp3(self):
+        src = self.source()
+        row = src._row(self.fake.songs[0])
+        p = src.fetch(row)
+        self.assertEqual(p.suffix, ".mp3")
+        self.assertTrue(p.read_bytes().startswith(b"MP3!"))
+        q = self.fake.streams[0]
+        self.assertEqual((q["format"], q["maxBitRate"], q["id"]), ("mp3", "256", "s1"))
+        self.assertFalse([c for c in self.fake.calls if c[0].endswith("download")])
+
+    def test_mp3_is_downloaded_unchanged(self):
+        src = self.source()
+        p = src.fetch(src._row(self.fake.songs[1]))
+        self.assertEqual(p.suffix, ".mp3")
+        self.assertTrue(p.read_bytes().startswith(b"AUDIO"))
+        self.assertFalse(getattr(self.fake, "streams", []))
+
+    def test_transcoding_can_be_switched_off_and_the_bitrate_set(self):
+        src = self.source(transcode="")
+        self.assertEqual(src.fetch(src._row(self.fake.songs[0])).suffix, ".flac")
+        src2 = self.source(transcode="mp3", transcode_bitrate=320)
+        src2.fetch(src2._row(self.fake.songs[0]))
+        self.assertEqual(self.fake.streams[-1]["maxBitRate"], "320")
 
 
 class SlowSourceTest(unittest.TestCase):
@@ -887,6 +944,17 @@ class EndToEndTest(unittest.TestCase):
     def get(self, path, headers=None):
         req = urllib.request.Request(self.base + path, headers=headers or {})
         return urllib.request.urlopen(req, timeout=60)
+
+    def test_head_on_a_song_answers_headers_only_without_starting_a_job(self):
+        sid = self.cat.all()[0].id
+        for path, code in (("/song/%s/main" % sid, 200), ("/song/nope/main", 404), ("/health", 200)):
+            req = urllib.request.Request(self.base + path, method="HEAD")
+            try:
+                r = urllib.request.urlopen(req, timeout=10)
+                status, body = r.status, r.read()
+            except urllib.error.HTTPError as e:
+                status, body = e.code, b""
+            self.assertEqual((status, body), (code, b""), path)
 
     def entry(self, title):
         return next(e for e in json.load(self.get("/catalog.json")) if e["title"] == title)

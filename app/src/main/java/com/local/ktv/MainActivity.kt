@@ -5604,6 +5604,7 @@ class MainActivity : AppCompatActivity() {
             applyPlaybackMode()
             if (startPositionMs > 0) player!!.seekTo(startPositionMs)
             prepareExternalVocal(song, startPositionMs)
+            ensureRemoteAccompany(song)
             if (playWhenPrepared) {
                 player!!.start()
                 startVocalIfReady()
@@ -6336,6 +6337,58 @@ class MainActivity : AppCompatActivity() {
             Log.w(TAG, "Embedded seamless vocal prepare failed path=$path", e)
             releaseVocalPlayer()
             false
+        }
+    }
+
+    /** fork: songs from the on-demand service's catalog arrive through the okdownload path, which fetches only the main file. Their
+     *  instrumental is `accompanyUrl`; fetch it next to the main file as `<id>.accompany.mp3` (the name Song.fromFile looks for),
+     *  set accompanyPath and start the external vocal player so the 原唱/伴唱 toggle has something to switch to. The service
+     *  answers 503 while the split is still running, so retry; 404 means this song has no instrumental. Runs off the main thread. */
+    private val accompanyFetching: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    private fun ensureRemoteAccompany(song: Song?) {
+        if (song == null || !song.remote || !song.accompanyPath.isNullOrBlank()) return
+        val url = song.accompanyUrl?.takeIf { it.isNotBlank() } ?: return
+        val key = song.id.orEmpty().ifBlank { return }
+        if (!accompanyFetching.add(key)) return
+        io.execute {
+            try {
+                val mainFile = SongOkDownloadManager.getLocalFile(song)
+                val base = mainFile.absolutePath.let { if (it.lastIndexOf('.') > it.lastIndexOf('/')) it.substring(0, it.lastIndexOf('.')) else it }
+                val target = File("$base.accompany.mp3")
+                var attempt = 0
+                while (attempt++ < 60 && !isDestroyed) {
+                    if (target.exists() && target.length() > 0) break
+                    val conn = (URL(url).openConnection() as HttpURLConnection).apply { connectTimeout = 15000; readTimeout = 60000 }
+                    try {
+                        val code = conn.responseCode
+                        if (code == 200) {
+                            val part = File(target.path + ".part")
+                            conn.inputStream.use { input -> FileOutputStream(part).use { input.copyTo(it) } }
+                            if (!part.renameTo(target)) throw java.io.IOException("cannot rename ${part.name}")
+                            break
+                        }
+                        if (code != 503) { Log.i(TAG, "accompany: HTTP $code for ${song.title}, no instrumental"); return@execute }
+                    } finally {
+                        conn.disconnect()
+                    }
+                    Thread.sleep(5000)
+                }
+                if (!target.exists()) return@execute
+                Log.i(TAG, "accompany fetched for ${song.title}: ${target.length()} bytes")
+                main.post {
+                    song.accompanyPath = target.absolutePath
+                    saveState()
+                    if (currentSong?.equals(song) == true) {
+                        runCatching { prepareExternalVocal(song, player?.currentPosition ?: 0) }
+                        applyPlaybackMode()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "accompany fetch failed for ${song.title}", e)
+            } finally {
+                accompanyFetching.remove(key)
+            }
         }
     }
 

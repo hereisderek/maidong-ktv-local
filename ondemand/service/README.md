@@ -62,6 +62,10 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   and re-reads everything when its song count or last-scan time changed. If the server is down or returns no songs, the songs
   already indexed stay. Auth is token + salt (`password`) or `api_key` (OpenSubsonic). The audio is downloaded to
   `<data dir>/staging` when a song is played or split.
+  Lyrics: every Subsonic song has a `lyricUrl`; the first `/song/<id>/lyric` request asks `getLyricsBySongId` (synced lines
+  become `[mm:ss.xx]text`, the entry in the song's language first, then any synced, then unsynced) and then the legacy
+  `getLyrics`. The result is cached as `<cache dir>/<source>/_lyrics/<id>.lrc`; no lyrics gives 404 (remembered for 1 h, a
+  failed request for 30 s only). A server without the endpoint is skipped quietly. The scan makes no lyrics requests.
 * **search_only** (octo-fiesta): nothing is synced. `GET /api/search?q=` asks the server and adds the matches to the index, so
   they appear in the catalog and can be played.
   octo appends the search text to the artist of external hits (`Jay Chou, qingtian`); trailing artist parts equal to the
@@ -183,7 +187,7 @@ Command line > environment > `--config` JSON file (same key names, lower case).
 ## Not done yet
 
 * No own Subsonic API yet (planned: `/rest/*` with a virtual "Karaoke" folder), and no automatic prefetch ordered by what you play.
-* Subsonic sources have no lyrics yet, and not been run against a real Navidrome or octo-fiesta (tested against a fake server).
+* Subsonic lyrics are tested against a fake server only, not a real Navidrome or octo-fiesta (the sources themselves too).
 * `category` is always `全部`; `language` is guessed from the script.
 * Not tested with the app on a device. Unknown until then: whether the app's download manager accepts the slow download
   (it has a 25 s stall watchdog), and whether the backing-track sidecar is fetched on that download path.

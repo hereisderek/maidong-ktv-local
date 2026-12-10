@@ -226,3 +226,137 @@ class SubsonicSource(Source):
                     tmp.unlink()
             log.info("fetched %s from %s: %d bytes in %.1fs", song["rel"], self.name, dest.stat().st_size, time.time() - t0)
             return dest
+
+
+# ---- lyrics (served as .lrc; fetched lazily on the first /song/<id>/lyric request, never during a scan) ----
+LYRICS_NONE_TTL = 3600.0       # a definite "this song has no lyrics" answer is remembered this long
+LYRICS_ERROR_TTL = 30.0        # a failed request (server down, timeout) is only remembered briefly
+LYRICS_ENDPOINT_TTL = 600.0    # a server without getLyricsBySongId is not asked again for this long
+LANG_PREFIX = {"国语": ("zh-hans", "zh-cn", "zh", "cmn", "zho", "chi", "zh-hant"), "日语": ("ja", "jpn"),
+               "韩语": ("ko", "kor"), "英语": ("en", "eng")}
+
+
+def lrc_stamp(ms):
+    cs = max(0, int(round(ms / 10.0)))
+    return "[%02d:%02d.%02d]" % (cs // 6000, cs // 100 % 60, cs % 100)
+
+
+def pick_structured(entries, language=""):
+    """The best entry of getLyricsBySongId's structuredLyrics: a synced one in the song's language, else the first
+    synced one, else the first with any text."""
+    entries = [e for e in entries or [] if isinstance(e, dict) and e.get("line")]
+    prefixes = LANG_PREFIX.get(language, ())
+
+    def rank(e):
+        lang = str(e.get("lang") or "").lower()
+        hit = [i for i, p in enumerate(prefixes) if lang == p or lang.startswith(p + "-")]
+        return hit[0] if hit else len(prefixes)
+    for want_synced in (True, False):
+        pool = [e for e in entries if bool(e.get("synced")) == want_synced]
+        if pool:
+            return min(pool, key=rank)          # min keeps the first of equals
+    return None
+
+
+def structured_to_lrc(entry):
+    """OpenSubsonic structured lyrics -> LRC text. Synced: [mm:ss.xx]text sorted by start, with the entry's offset (ms)
+    added; empty lines are dropped. Unsynced: the plain lines. Returns "" when nothing is left."""
+    lines = entry.get("line") or []
+    if entry.get("synced"):
+        offset = entry.get("offset") or 0
+        timed = []
+        for n, ln in enumerate(lines):
+            try:
+                start = float(ln.get("start")) + float(offset)
+            except (TypeError, ValueError):
+                continue
+            for part in str(ln.get("value") or "").splitlines():
+                if part.strip():
+                    timed.append((start, n, part.strip()))
+        timed.sort(key=lambda t: (t[0], t[1]))
+        return "\n".join(lrc_stamp(s) + v for s, _, v in timed)
+    out = [str(ln.get("value") or "").rstrip() for ln in lines]
+    return "\n".join(out).strip()
+
+
+def _error_code(e):
+    text = str(e)
+    if "(code 70)" in text or "HTTP 404" in text:
+        return 70
+    return None
+
+
+def _lyrics_state(self):
+    if not hasattr(self, "_lyr"):
+        self._lyr = {"memo": {}, "endpoint_down": 0.0, "lock": threading.Lock(), "locks": {}}
+    return self._lyr
+
+
+def fetch_lyrics_text(self, song):
+    """LRC text for a song: getLyricsBySongId first, then the legacy getLyrics. Returns (text, definite) where
+    definite is False when a request failed, so the caller does not remember "none" for long.
+    A server without the endpoint (error 70 / HTTP 404) is skipped quietly."""
+    st = _lyrics_state(self)
+    song = dict(song)                    # an index row (sqlite3.Row) has no .get
+    failed = False
+    if time.time() >= st["endpoint_down"]:
+        try:
+            body = self.call("getLyricsBySongId", id=song["ref"])
+            entry = pick_structured((body.get("lyricsList") or {}).get("structuredLyrics"), song.get("language") or "")
+            text = structured_to_lrc(entry) if entry else ""
+            if text:
+                return text, True
+        except SubsonicError as e:
+            if _error_code(e) == 70:
+                st["endpoint_down"] = time.time() + LYRICS_ENDPOINT_TTL
+                log.debug("%s has no getLyricsBySongId", self.name)
+            else:
+                failed = True
+                log.debug("getLyricsBySongId %s: %s", song["ref"], e)
+    if not song.get("singer") or not song.get("title"):
+        return "", not failed
+    try:
+        body = self.call("getLyrics", artist=song["singer"], title=song["title"])
+        text = str((body.get("lyrics") or {}).get("value") or "").strip()
+        return text, not failed
+    except SubsonicError as e:
+        if _error_code(e) != 70:
+            failed = True
+            log.debug("getLyrics %s: %s", song["ref"], e)
+        return "", not failed
+
+
+def lyric_cache_file(self, song):
+    base = Path(self.lyrics_dir) if getattr(self, "lyrics_dir", None) else self.staging / self.name / "lyrics"
+    return base / (song["id"] + ".lrc")
+
+
+def subsonic_lyric_path(self, song):
+    """Path of the cached .lrc for a song, fetching it first when needed; None when the server has no lyrics for it."""
+    dest = lyric_cache_file(self, song)
+    if dest.is_file() and dest.stat().st_size > 0:
+        return dest
+    st = _lyrics_state(self)
+    with st["lock"]:
+        lock = st["locks"].setdefault(song["id"], threading.Lock())
+    with lock:
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        until = st["memo"].get(song["id"], 0.0)
+        if time.time() < until:
+            return None
+        text, definite = fetch_lyrics_text(self, song)
+        if text:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".part")
+            tmp.write_text(text + "\n", encoding="utf-8")
+            os.replace(tmp, dest)
+            st["memo"].pop(song["id"], None)
+            return dest
+        st["memo"][song["id"]] = time.time() + (LYRICS_NONE_TTL if definite else LYRICS_ERROR_TTL)
+        return None
+
+
+SubsonicSource.lazy_lyrics = True       # the catalog lists a lyricUrl without asking the server
+SubsonicSource.lyrics_dir = None
+SubsonicSource.lyric_path = subsonic_lyric_path

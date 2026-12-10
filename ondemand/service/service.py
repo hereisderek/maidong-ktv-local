@@ -35,6 +35,7 @@ from index import Index
 from pinyin import Pinyin
 from sources import LocalSource, SourceManager, VIDEO_EXT
 from subsonic import SubsonicSource
+from youtube import YouTubeSource
 from workers import PriorityGate, Worker, WorkerError, WorkerPool
 
 VERSION = "0.3.0"
@@ -727,6 +728,11 @@ def make_sources(settings):
             out.append(SubsonicSource(c["name"], c["url"], user=c.get("user", ""), password=c.get("password", ""), api_key=c.get("api_key", ""),
                                       search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging"),
                                       transcode=c.get("transcode", "mp3"), transcode_bitrate=c.get("transcode_bitrate", 256)))
+        elif kind == "youtube":
+            out.append(YouTubeSource(c["name"], ytdlp=c.get("ytdlp", "yt-dlp"), staging=str(Path(settings["data_dir"]) / "staging"),
+                                     max_height=c.get("max_height", 720), search_limit=c.get("search_limit", 10),
+                                     cache_days=c.get("cache_days", 7), cookies_file=c.get("cookies_file", ""),
+                                     js_runtime=c.get("js_runtime", ""), player_client=c.get("player_client", ""), proxy=c.get("proxy", "")))
         else:
             raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]

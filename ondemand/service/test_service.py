@@ -490,6 +490,206 @@ class SubsonicTest(unittest.TestCase):
         self.assertEqual(subsonic.strip_query_artist("qingtian", "qingtian"), "qingtian")
 
 
+FAKE_YTDLP = """#!@PY@
+import json, os, sys, time
+a = sys.argv[1:]
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "calls.log"), "a") as f:
+    f.write(json.dumps(a) + "\\n")
+mode = open(os.path.join(here, "mode")).read().strip() if os.path.exists(os.path.join(here, "mode")) else "ok"
+if a == ["--version"]:
+    print("2099.01.01"); sys.exit(0)
+if mode.startswith("err:"):
+    sys.stderr.write(mode[4:].replace("|", "\\n") + "\\n"); sys.exit(1)
+if "-J" in a:
+    print(json.dumps({"entries": [
+        {"id": "dQw4w9WgXcQ", "title": "Rick Astley - Never Gonna Give You Up (Official Music Video) [4K]", "channel": "Rick Astley", "duration": 213, "live_status": "not_live"},
+        {"id": "AAAAAAAAAAA", "title": "Adele - Hello (Official Video)", "channel": "AdeleVEVO", "duration": 367},
+        {"id": "BBBBBBBBBBB", "title": "10 hours of songs", "channel": "Mix", "duration": 36000},
+        {"id": "UCxxxxxxxxxxxxxxxxxxxxxx", "title": "A channel", "channel": "x"},
+        {"id": "CCCCCCCCCCC", "title": "Live now", "channel": "x", "duration": None, "live_status": "is_live"}]}))
+    sys.exit(0)
+o = a[a.index("-o") + 1]
+if mode == "slow":
+    time.sleep(1.0)
+os.makedirs(os.path.dirname(o), exist_ok=True)
+if mode == "tiny":
+    open(o.replace("%(ext)s", "mp4"), "wb").write(b"x")
+else:
+    open(o.replace("%(ext)s", "f137.mp4"), "wb").write(b"partial")           # an intermediate file that must not survive
+    open(o.replace("%(ext)s", "mp4"), "wb").write(b"\\x00\\x00\\x00\\x18ftypmp42" + b"V" * 30000)
+"""
+
+
+class YouTubeTest(unittest.TestCase):
+    def setUp(self):
+        import index as idx
+        import pinyin as pin
+        import youtube
+        self.youtube = youtube
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.fake = self.bin / "yt-dlp"
+        self.fake.write_text(FAKE_YTDLP.replace("@PY@", sys.executable))
+        self.fake.chmod(0o755)
+        self.index = idx.Index(":memory:")
+        self.src = youtube.YouTubeSource("yt", ytdlp=str(self.fake), staging=str(self.root / "staging"), cache_days=7)
+        self.src.bind(self.index, pin.Pinyin(None))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def calls(self):
+        p = self.bin / "calls.log"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def mode(self, m):
+        (self.bin / "mode").write_text(m)
+
+    def row(self):
+        sources.SourceManager([self.src], self.index).live_search("rick")
+        return self.index.get(sources.song_id("yt", "dQw4w9WgXcQ"))
+
+    def test_title_parsing_removes_noise_and_splits_artist(self):
+        yt = self.youtube
+        self.assertEqual(yt.parse_names("Rick Astley - Never Gonna Give You Up (Official Music Video) [4K]"), ("Rick Astley", "Never Gonna Give You Up"))
+        self.assertEqual(yt.parse_names("周杰伦 Jay Chou【晴天 Sunny Day】官方MV", "JVR Music"), ("JVR Music", "周杰伦 Jay Chou【晴天 Sunny Day】官方MV"))
+        self.assertEqual(yt.parse_names("周杰倫 - 晴天 (Official HD MV)"), ("周杰倫", "晴天"))
+        self.assertEqual(yt.parse_names("Hello (Official Video)", "AdeleVEVO"), ("Adele", "Hello"))
+        self.assertEqual(yt.parse_names("Song Title", "Artist - Topic"), ("Artist", "Song Title"))
+        self.assertEqual(yt.parse_names("Rick Astley - Never Gonna Give You Up (Official Video) (4K Remaster)"), ("Rick Astley", "Never Gonna Give You Up"))
+        self.assertEqual(yt.parse_names("A - B (Remix)"), ("A", "B (Remix)"))            # a real bracket stays
+        self.assertEqual(yt.parse_names("A - B - Official Video"), ("A", "B - Official Video"))
+
+    def test_command_lines_are_lists_with_the_right_format_and_a_validated_id(self):
+        yt = self.youtube
+        cmd = yt.download_cmd("/x/yt-dlp", "dQw4w9WgXcQ", "/o/video.%(ext)s", 720, cookies="/c.txt", js_runtime="node:/usr/bin/node", player_client="tv")
+        self.assertEqual(cmd[0], "/x/yt-dlp")
+        self.assertIn("--no-playlist", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], "bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]")
+        self.assertEqual(cmd[cmd.index("--merge-output-format") + 1], "mp4")
+        self.assertEqual(cmd[cmd.index("--cookies") + 1], "/c.txt")
+        self.assertEqual(cmd[cmd.index("--js-runtimes") + 1], "node:/usr/bin/node")
+        self.assertEqual(cmd[cmd.index("--extractor-args") + 1], "youtube:player_client=tv")
+        self.assertEqual(cmd[-2:], ["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+        for bad in ("--exec=rm", "short", "dQw4w9WgXcQ&x=1", ""):
+            with self.assertRaises(yt.YouTubeError):
+                yt.download_cmd("/x/yt-dlp", bad, "/o")
+        s = yt.search_cmd("/x/yt-dlp", "晴天 周杰伦", 5)
+        self.assertEqual(s[-1], "ytsearch5:晴天 周杰伦")
+        self.assertIn("--flat-playlist", s)
+        self.assertIn("-J", s)
+
+    def test_live_search_indexes_music_videos_and_skips_mixes_channels_and_live(self):
+        mgr = sources.SourceManager([self.src], self.index)
+        self.assertEqual(mgr.live_search("rick"), {"yt": 2})
+        row = self.index.get(sources.song_id("yt", "dQw4w9WgXcQ"))
+        self.assertEqual((row["singer"], row["title"], row["ref"], row["album"], row["duration"]), ("Rick Astley", "Never Gonna Give You Up", "dQw4w9WgXcQ", "YouTube MV", 213))
+        self.assertTrue(row["rel"].endswith("[dQw4w9WgXcQ].mp4"))
+        self.assertEqual(self.index.get(sources.song_id("yt", "AAAAAAAAAAA"))["singer"], "Adele")
+        self.assertEqual(self.index.count("yt"), 2)
+        self.assertEqual(self.src.scan(full=True), {"skipped": "search only"})
+        mgr.live_search("rick")                                      # the same query is answered from memory
+        self.assertEqual(len([c for c in self.calls() if "-J" in c]), 1)
+        self.assertTrue(any(a.startswith("ytsearch10:") for a in self.calls()[0]))
+
+    def test_fetch_downloads_once_to_staging_and_leaves_no_intermediate_files(self):
+        row = self.row()
+        p = self.src.fetch(row)
+        self.assertEqual(p, self.root / "staging" / "yt" / (row["id"] + ".mp4"))
+        self.assertGreater(p.stat().st_size, 20000)
+        self.assertEqual(sorted(x.name for x in p.parent.iterdir()), [p.name])
+        self.assertEqual(self.index.get(row["id"])["size"], p.stat().st_size)
+        n = len(self.calls())
+        self.assertEqual(self.src.fetch(row), p)
+        self.assertEqual(len(self.calls()), n)
+
+    def test_concurrent_fetches_of_one_video_run_yt_dlp_once(self):
+        row = self.row()
+        self.mode("slow")
+        n = len(self.calls())
+        out = []
+        ts = [threading.Thread(target=lambda: out.append(self.src.fetch(row))) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(len(set(out)), 1)
+        self.assertEqual(len(self.calls()) - n, 1)
+
+    def test_errors_are_named_not_swallowed(self):
+        row = self.row()
+        cases = [("err:ERROR: [youtube] x: Sign in to confirm you're not a bot", "sign-in"),
+                 ("err:ERROR: unable to download video data: HTTP Error 403: Forbidden", "403"),
+                 ("err:WARNING: [youtube] No supported JavaScript runtime could be found", "JavaScript runtime"),
+                 ("err:ERROR: Requested format is not available", "H.264"),
+                 ("tiny", "no usable file")]
+        for mode, text in cases:
+            self.mode(mode)
+            with self.assertRaises(self.youtube.YouTubeError) as cm:
+                self.src.fetch(row)
+            self.assertIn(text, str(cm.exception), mode)
+            self.assertEqual([x for x in (self.root / "staging" / "yt").iterdir()], [], mode)     # nothing half done stays
+        missing = self.youtube.YouTubeSource("m", ytdlp=str(self.root / "nope"), staging=str(self.root / "s2"))
+        missing.bind(self.index, service.Pinyin())
+        with self.assertRaises(self.youtube.YouTubeError):
+            missing.fetch(row)
+        self.assertFalse(missing.check()["ok"])
+        self.assertTrue(self.src.check()["ok"])
+        self.assertIn("2099.01.01", self.src.check()["detail"])
+
+    def test_old_downloads_are_removed_and_a_hit_keeps_a_file_fresh(self):
+        d = self.root / "staging" / "yt"
+        d.mkdir(parents=True)
+        old, used = d / "old.mp4", d / "used.mp4"
+        for f in (old, used):
+            f.write_bytes(b"v" * 100)
+            os.utime(f, (time.time() - 9 * 86400,) * 2)
+        os.utime(used)                                           # played today
+        self.assertEqual(self.src.cleanup(), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(used.exists())
+
+    def test_through_the_service_head_gives_the_real_length_and_the_config_builds_the_source(self):
+        st = {"sources": [{"name": "yt", "type": "youtube", "ytdlp": str(self.fake), "max_height": 480, "search_limit": 3, "cache_days": 2}],
+              "cache_dir": str(self.root / "cache"), "data_dir": str(self.root / "data"), "format": "mp3", "scan_interval_s": 300,
+              "full_scan_hours": 24, "pinyin_file": "", "token": "", "hold_mode": "off", "original_url": False, "public_url": "", "port": 0}
+        (self.root / "cache").mkdir()
+        (self.root / "data").mkdir()
+        index = service.Index(self.root / "data" / "index.sqlite")
+        srcs = service.make_sources(st)
+        self.assertEqual((srcs[0].type, srcs[0].max_height, srcs[0].search_limit, srcs[0].cache_days), ("youtube", 480, 3, 2.0))
+        srcs[0].bind(index, service.Pinyin())
+        mgr = service.SourceManager(srcs, index)
+        cat = service.Catalog(index, mgr.sources, self.root / "cache", "mp3")
+
+        class J:
+            jobs = {}
+
+            def ensure(self, song, priority=5):
+                return None
+        server = ThreadingHTTPServer(("127.0.0.1", 0), service.make_handler(cat, J(), None, mgr, st))
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = "http://127.0.0.1:%d" % server.server_address[1]
+            found = json.load(urllib.request.urlopen(base + "/api/search?q=rick", timeout=30))
+            self.assertEqual(found["live"], {"yt": 2})
+            hit = [r for r in found["results"] if r["title"] == "Never Gonna Give You Up"][0]
+            self.assertEqual(hit["singer"], "Rick Astley")
+            h = urllib.request.urlopen(urllib.request.Request(base + "/song/%s/main" % hit["id"].split("/")[-1], method="HEAD"), timeout=30)
+            body = urllib.request.urlopen(base + "/song/%s/original" % hit["id"], timeout=30).read()
+            self.assertEqual((h.headers["Content-Type"], int(h.headers["Content-Length"])), ("video/mp4", len(body)))
+            self.mode("err:ERROR: Sign in to confirm you're not a bot")
+            os.remove(next((self.root / "data" / "staging" / "yt").glob("*.mp4")))
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(base + "/song/%s/original" % hit["id"], timeout=30)
+            self.assertEqual(cm.exception.code, 502)
+            self.assertIn("sign-in", cm.exception.read().decode())
+        finally:
+            server.shutdown()
+
+
 class AppFormatTest(unittest.TestCase):
     """The app's ffmpeg cannot play FLAC/WAV/OGG: those songs are fetched as an MP3 transcode from the Subsonic server."""
 

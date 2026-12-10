@@ -390,7 +390,7 @@ class SourceManager:
                 t = threading.Thread(target=one, args=(s,), daemon=True, name="search-" + s.name)
                 t.start()
                 threads.append(t)
-        end = time.time() + timeout
+        end = time.time() + max([timeout] + [getattr(s, "search_timeout", 0) for s in self.sources.values() if getattr(s, "search_only", False)])
         for t in threads:
             t.join(max(0.0, end - time.time()))
         return dict(out)

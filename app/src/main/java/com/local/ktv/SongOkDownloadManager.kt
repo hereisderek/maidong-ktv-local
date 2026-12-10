@@ -47,7 +47,9 @@ object SongOkDownloadManager {
 
     @JvmStatic
     fun getLocalFile(song: Song): File {
-        val fileName = song.filename?.takeIf(String::isNotEmpty) ?: "${song.id}.ts"
+        // fork: network-catalog songs are plain media files, so keep them off the .ts decrypt/validate path; a neutral extension lets ffmpeg probe the real format (".mp4" forced the mov demuxer on FLAC)
+        val fileName = song.filename?.takeIf(String::isNotEmpty)
+            ?: if (song.remote) song.id.orEmpty().replace(Regex("[^A-Za-z0-9_.-]"), "_") + ".media" else "${song.id}.ts"
         return File("${MuseDatabase.VIDEO_ROOT}/${MuseDatabase.CLOUD_SONG_DIR}", fileName)
     }
 
@@ -189,6 +191,8 @@ object SongOkDownloadManager {
         val musicNo = musicNoFromFile ?: song.id
         if (!forceRefresh) {
             song.downloadUrl?.takeIf(String::isNotBlank)?.let { cached -> return cached }
+            // fork: a restored catalog download may have lost downloadUrl but still carries the catalog url
+            if (song.remote) song.videoUrl?.takeIf(String::isNotBlank)?.let { return it }
         }
         return SongApiClient.getSongDownloadUrl(musicNo).orEmpty().also { url ->
             // 请求源 = 本次点歌实际命中的源(JS 上报); 取不到时留空。
@@ -312,7 +316,8 @@ object SongOkDownloadManager {
                 retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理")
                 return
             }
-            if (TsDecryptor.isEncrypted(downloadedFile)) {
+            // fork: only transport-stream targets can be vendor-encrypted; catalog audio/video files are kept as-is
+            if (SongFileValidator.requiresTransportStream(target) && TsDecryptor.isEncrypted(downloadedFile)) {
                 val decrypted = File(downloadedFile.parentFile, "${downloadedFile.name}.decrypted")
                 decrypted.delete()
                 val decryptedOk = TsDecryptor.decryptFile(downloadedFile, decrypted)

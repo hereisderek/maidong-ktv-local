@@ -27,5 +27,12 @@
   "miniY": "",
   "phoneWidth": 480,
   "phoneHeight": 800,
-  "phoneTopMargin": 32
+  "phoneTopMargin": 32,
+  "youtube": {
+    "enabled": false,
+    "ytDlpPath": "yt-dlp\\yt-dlp.exe",
+    "maxResults": 15,
+    "maxHeight": 720,
+    "searchSuffix": "KTV"
+  }
 }

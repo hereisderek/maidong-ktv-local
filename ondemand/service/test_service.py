@@ -415,6 +415,15 @@ class SubsonicTest(unittest.TestCase):
         self.src.fetch(row)
         self.assertEqual(len([c for c in self.fake.calls if c[0].endswith("download")]), n)
 
+    def test_external_track_suffix_is_not_a_provider_name_and_rel_stays_inside_the_cache(self):
+        import subsonic
+        ext = {"id": "ext-1", "title": "..", "artist": "..", "album": "A/B", "track": 0, "suffix": "GDStudio-Apple", "contentType": "audio/mpeg"}
+        row = self.src._row(ext)
+        self.assertEqual(row["rel"], "Unknown/A_B/0 - Unknown.mp3")
+        self.assertEqual(subsonic.audio_suffix({"suffix": "AppleMusic", "contentType": "audio/flac"}), "flac")
+        self.assertEqual(subsonic.audio_suffix({"suffix": "FLAC"}), "flac")
+        self.assertEqual(subsonic.audio_suffix({}), "mp3")
+
     def test_search_only_source_is_not_synced_but_finds_and_indexes_matches(self):
         import subsonic
         octo = subsonic.SubsonicSource("octo", self.fake.url, api_key="key", search_only=True, staging=self.tmp.name)

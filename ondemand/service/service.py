@@ -626,11 +626,11 @@ def load_settings(argv=None):
     ap.add_argument("--original-url", action="store_true", default=None, help="also give each song an originalUrl")
     args = ap.parse_args(argv)
     secrets_file = os.environ.get("SERVICE_SECRETS_FILE", "")
-    if secrets_file:
-        load_secrets_env(secrets_file)
-    elif args.config and (Path(args.config).resolve().parent / "secrets.env").is_file():
-        load_secrets_env(Path(args.config).resolve().parent / "secrets.env")
     try:
+        if secrets_file:
+            load_secrets_env(secrets_file)
+        elif args.config and (Path(args.config).resolve().parent / "secrets.env").is_file():
+            load_secrets_env(Path(args.config).resolve().parent / "secrets.env")
         cfg = resolve_secrets(json.loads(Path(args.config).read_text(encoding="utf-8"))) if args.config else {}
     except ConfigError as e:
         ap.error(str(e))

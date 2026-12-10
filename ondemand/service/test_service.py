@@ -16,6 +16,7 @@ from pathlib import Path
 
 import service
 import sources
+import workers
 
 WORKER_PY = Path(__file__).resolve().parent.parent / "worker" / "worker.py"
 
@@ -697,6 +698,116 @@ class SubsonicLyricsTest(unittest.TestCase):
         e = service.catalog_entry(song, "http://h", False)
         self.assertTrue(e["lyricUrl"].endswith("/lyric"))
         self.assertEqual(self.lyr_calls(), [])
+
+
+class ReviewFixesTest(unittest.TestCase):
+    """Regressions found by the code review of the ondemand PR stack."""
+
+    def serve(self, handler):
+        """One-shot raw TCP server: handler(conn) runs per connection. Returns (port, stop)."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        stop = threading.Event()
+
+        def loop():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                try:
+                    handler(conn)
+                finally:
+                    conn.close()
+        threading.Thread(target=loop, daemon=True).start()
+        return srv.getsockname()[1], lambda: (stop.set(), srv.close())
+
+    def test_cut_result_download_is_an_error_not_a_complete_file(self):
+        def h(conn):
+            if b"/health" in conn.recv(4096):
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+                return
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b"x" * 40)     # then the connection drops
+        port, stop = self.serve(h)
+        try:
+            w = workers.Worker(["127.0.0.1:%d" % port], timeout=2)
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(workers.WorkerError):
+                    w.request("GET", "/jobs/x/result", stream_to=str(Path(d) / "out"))
+        finally:
+            stop()
+
+    def test_upload_retry_sends_the_whole_file_again(self):
+        import io
+        seen = []
+
+        def h(conn):
+            conn.settimeout(2)
+            buf = b""
+            try:
+                while b"\r\n\r\n" not in buf:
+                    buf += conn.recv(65536)
+                head, _, rest = buf.partition(b"\r\n\r\n")
+                if b"/health" in head:
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}")
+                    return
+                if not seen:
+                    seen.append("dropped")
+                    return                                  # first attempt: drop the connection before answering
+                while len(rest) < 1000:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    rest += chunk
+                seen.append(len(rest))
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            except OSError:
+                seen.append("timeout")
+        port, stop = self.serve(h)
+        try:
+            w = workers.Worker(["127.0.0.1:%d" % port], timeout=3)
+            body = io.BytesIO(b"y" * 1000)
+            body.read(10)                                   # the caller's current position is where the upload starts
+            body = io.BytesIO(b"y" * 1000)
+            code, _ = w.request("POST", "/jobs", body=body, headers={"Content-Length": "1000"})
+            self.assertEqual(code, 200)
+            self.assertEqual(seen[-1], 1000)
+        finally:
+            stop()
+
+    def test_cache_path_cannot_leave_the_cache_dir(self):
+        import types
+        with tempfile.TemporaryDirectory() as d:
+            music = Path(d) / "music"
+            music.mkdir()
+            index, mgr, cat = make_stack(music, Path(d) / "cache", Path(d) / "data")
+            root = (Path(d) / "cache" / "octo").resolve()
+            for rel in ("../../evil.mp3", "/etc/evil.mp3"):
+                p = cat.cache_path(types.SimpleNamespace(source="octo", rel=rel, id="a/b:1"))
+                p.resolve().relative_to(root)               # raises ValueError when it escaped
+            ok = cat.cache_path(types.SimpleNamespace(source="octo", rel="A/B/01 T.mp3", id="1"))
+            self.assertEqual(ok, Path(d) / "cache" / "octo" / "A" / "B" / "01 T.accompany.mp3")
+            index.close()
+
+    def test_unreadable_secrets_file_is_a_clean_config_error(self):
+        import contextlib
+        import io
+        saved = dict(os.environ)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                cfg = Path(d) / "service.json"
+                cfg.write_text(json.dumps({"sources": [{"name": "l", "type": "local", "path": d}]}))
+                os.environ["SERVICE_SECRETS_FILE"] = str(Path(d) / "missing.env")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    service.load_settings(["--config", str(cfg)])
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("cannot read secrets file", err.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
 
 
 class HoldTest(unittest.TestCase):

@@ -1050,7 +1050,7 @@ class Manager:
         finally:
             runner = alloc["runner"] or runner
             with self.cv:
-                if runner is not None:
+                if runner is not None and not alloc.get("released"):
                     if not runner.alive():
                         if runner in self.runners:
                             self.runners.remove(runner)
@@ -1107,6 +1107,7 @@ class Manager:
                 self.stats["peak_mb"][name] = max(peak, int(self.stats["peak_mb"].get(name, 0) * 0.95))
             self._save_stats()
         runner.busy, runner.last_used = False, time.time()
+        alloc["released"] = True                    # _run must not touch the runner again: a queued job may own it by now
         self._release(job["id"])                    # the CPU/GPU is free now; encoding is cheap
 
         self._set(job, state="encoding", stage="Encoding", progress=85)

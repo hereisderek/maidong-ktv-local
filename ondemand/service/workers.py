@@ -60,20 +60,27 @@ class Worker:
     def request(self, method, path, body=None, headers=None, stream_to=None):
         """JSON request (or a download into `stream_to`). Re-resolves the address once on a connection error."""
         last = None
+        start = body.tell() if hasattr(body, "seek") and hasattr(body, "tell") else None
         for attempt in (0, 1):
             base = self.resolve(force=bool(attempt))
             try:
+                if start is not None:
+                    body.seek(start)                # the retry must send the upload from its first byte
                 c = self._conn(base)
                 c.request(method, path, body=body, headers=self._headers(headers))
                 r = c.getresponse()
                 if stream_to is not None and r.status == 200:
+                    want, got = r.getheader("Content-Length"), 0
                     with open(stream_to, "wb") as f:
                         while True:
                             block = r.read(1 << 20)
                             if not block:
                                 break
+                            got += len(block)
                             f.write(block)
                     c.close()
+                    if want is not None and want.isdigit() and got != int(want):
+                        raise OSError("download cut: got %d of %s bytes" % (got, want))     # read() reports a cut connection as a clean end
                     return 200, {}
                 data = r.read()
                 c.close()

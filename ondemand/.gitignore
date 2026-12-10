@@ -1,0 +1,11 @@
+# Fork-only ignore rules. They live here, not in the root .gitignore, so
+# syncing upstream never conflicts on that file.
+
+# On-demand service: real config and secrets stay out of git
+# (commit encrypted *.sops.* copies instead)
+service/service.json
+secrets.env
+*.secrets.env
+
+__pycache__/
+*.pyc

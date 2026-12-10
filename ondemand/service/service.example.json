@@ -1,13 +1,13 @@
 {
   "sources": [
     {"name": "local", "type": "local",    "path": "/music"},
-    {"name": "navi",  "type": "subsonic", "url": "http://navidrome:4533", "user": "YOUR_USER", "password": "YOUR_PASSWORD"},
-    {"name": "octo",  "type": "subsonic", "url": "https://octo.example.org", "api_key": "YOUR_KEY", "search_only": true}
+    {"name": "navi",  "type": "subsonic", "url": "http://navidrome:4533", "user": "${NAVI_USER:-YOUR_USER}", "password": "${NAVI_PASSWORD}"},
+    {"name": "octo",  "type": "subsonic", "url": "https://octo.example.org", "api_key_file": "/run/secrets/octo_key", "search_only": true}
   ],
 
   "workers": [
-    {"name": "pc",  "urls": ["192.168.1.50:8780", "pc.lan:8780", "pc.tailnet.ts.net:8780"], "token": "WORKER_TOKEN"},
-    {"name": "mac", "urls": ["mac.lan:8780"], "token": "WORKER_TOKEN"}
+    {"name": "pc",  "urls": ["192.168.1.50:8780", "pc.lan:8780", "pc.tailnet.ts.net:8780"], "token": "${WORKER_TOKEN}"},
+    {"name": "mac", "urls": ["mac.lan:8780"], "token": "${WORKER_TOKEN}"}
   ],
 
   "cache_dir": "/cache",
@@ -17,7 +17,7 @@
   "format": "mp3",
   "bitrate": "256k",
 
-  "token": "SERVICE_TOKEN",
+  "token": "${SERVICE_TOKEN}",
   "public_url": "",
   "port": 8080,
 

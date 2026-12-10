@@ -100,6 +100,75 @@ class LoggingTest(unittest.TestCase):
         self.assertIsNone(service.logsetup.setup({"SERVICE_LOG": "off"}))
 
 
+class SecretsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.saved = dict(os.environ)
+        for k in ("NAVI_PASSWORD", "SERVICE_SECRETS_FILE", "SERVICE_TOKEN", "NAVI_USER"):
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.saved)
+        self.tmp.cleanup()
+
+    def config(self, cfg):
+        p = self.dir / "service.json"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        return ["--config", str(p), "--music-dir", str(self.dir), "--cache-dir", str(self.dir / "c")]
+
+    def test_expansion_and_default(self):
+        os.environ["NAVI_PASSWORD"] = "pw1"
+        out = service.resolve_secrets({"sources": [{"password": "${NAVI_PASSWORD}", "user": "${NAVI_USER:-bob}", "url": "http://a/${NAVI_PASSWORD}/x"}], "port": 80})
+        self.assertEqual(out["sources"][0], {"password": "pw1", "user": "bob", "url": "http://a/pw1/x"})
+        self.assertEqual(out["port"], 80)
+
+    def test_plain_config_unchanged(self):
+        cfg = {"a": "plain $ value", "b": ["x", {"c": 1}], "pinyin_file": "/p.json"}
+        self.assertEqual(service.resolve_secrets(cfg), cfg)
+
+    def test_missing_variable_names_path_not_value(self):
+        with self.assertRaises(service.ConfigError) as cm:
+            service.resolve_secrets({"sources": [{}, {"password": "${NAVI_PASSWORD}"}]})
+        self.assertIn("sources[1].password", str(cm.exception))
+        self.assertIn("NAVI_PASSWORD", str(cm.exception))
+
+    def test_file_key(self):
+        f = self.dir / "navi"
+        f.write_text("filepw\n", encoding="utf-8")
+        out = service.resolve_secrets({"sources": [{"password_file": str(f)}]})
+        self.assertEqual(out["sources"][0], {"password": "filepw"})
+        with self.assertRaises(service.ConfigError) as cm:
+            service.resolve_secrets({"sources": [{"password_file": str(self.dir / "nope")}]})
+        self.assertIn("sources[0].password_file", str(cm.exception))
+
+    def test_secrets_env_next_to_config_does_not_override_environment(self):
+        (self.dir / "secrets.env").write_text("# c\nNAVI_PASSWORD=fromfile\nexport SERVICE_TOKEN='tok'\n\nNAVI_USER=\"u\"\n", encoding="utf-8")
+        os.environ["NAVI_USER"] = "fromenv"
+        s = service.load_settings(self.config({"token": "${SERVICE_TOKEN}", "sources": [{"name": "n", "type": "subsonic", "url": "http://x", "password": "${NAVI_PASSWORD}"}]}))
+        self.assertEqual(s["sources"][0]["password"], "fromfile")
+        self.assertEqual(s["token"], "tok")
+        self.assertEqual(os.environ["NAVI_USER"], "fromenv")
+
+    def test_service_secrets_file_variable(self):
+        f = self.dir / "elsewhere.env"
+        f.write_text("NAVI_PASSWORD=viaenv\n", encoding="utf-8")
+        os.environ["SERVICE_SECRETS_FILE"] = str(f)
+        s = service.load_settings(self.config({"sources": [{"name": "n", "type": "subsonic", "url": "http://x", "password": "${NAVI_PASSWORD}"}]}))
+        self.assertEqual(s["sources"][0]["password"], "viaenv")
+
+    def test_load_settings_missing_variable_exits_without_value(self):
+        with self.assertRaises(SystemExit):
+            service.load_settings(self.config({"sources": [{"name": "n", "type": "subsonic", "url": "http://x", "password": "${NAVI_PASSWORD}"}]}))
+
+    def test_redact(self):
+        out = service.redact("GET /api/x?a=1&token=SECRET&t=abc HTTP/1.1")
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("abc", out)
+        self.assertIn("a=1", out)
+
+
 class ScanTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

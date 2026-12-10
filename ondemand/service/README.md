@@ -68,6 +68,45 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
 Sources are scanned and checked in parallel and their songs share one catalog. Keep passwords in the config file, not in the
 command line.
 
+## Secrets
+
+Keep passwords and tokens out of git. Every string in the `--config` JSON can reference them:
+
+- `"${VAR}"` takes the value from the environment; `"${VAR:-default}"` falls back to `default`. A missing variable with no default stops startup with an error naming the config path (for example `sources[1].password`), never a value.
+- `"K_file": "/run/secrets/navi"` next to (instead of) a key `K` reads the value from that file, stripped (Docker/Kubernetes secrets). Example: `"password_file": "/run/secrets/navi"`. `pinyin_file` is a normal option, not a secret file.
+- `secrets.env` (`KEY=VALUE` lines, `#` comments) is loaded from the config file's directory, or from `SERVICE_SECRETS_FILE`. It never overrides variables already set in the environment. See `secrets.env.example`.
+
+`service.json`, `secrets.env` and `*.secrets.env` are in `.gitignore`. Request lines in the debug log have `token`, `password`, `api_key` query values masked.
+
+### Committing secrets encrypted (sops + age)
+
+To keep the secrets in git anyway, encrypt `secrets.env` with [sops](https://github.com/getsops/sops) and an [age](https://github.com/FiloSottile/age) key. Neither is installed by this project.
+
+```sh
+age-keygen -o ~/.config/sops/age/keys.txt       # once per machine; keep it private, copy it to every clone
+```
+
+`.sops.yaml` in the repo root (use the public key printed by age-keygen):
+
+```yaml
+creation_rules:
+  - path_regex: .*\.secrets\.env$
+    age: age1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+```sh
+sops --encrypt --input-type dotenv --output-type dotenv secrets.env > prod.secrets.env.sops   # commit the .sops file
+```
+
+Decrypt at start (the plaintext never touches disk):
+
+```sh
+export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
+sops exec-env prod.secrets.env.sops 'python3 service.py --config service.json'
+```
+
+Or decrypt to a file for `SERVICE_SECRETS_FILE`: `sops --decrypt --input-type dotenv --output-type dotenv prod.secrets.env.sops > secrets.env`. Note `*.secrets.env` is ignored, so the committed file uses the `.sops` suffix.
+
 ## Workers
 
 `WORKER_URL` is the one-line setup: one worker, with one or more addresses separated by commas, tried in order (IP, hostname,

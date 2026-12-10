@@ -222,11 +222,11 @@ def make_handler(cat, jobs, pool, mgr, settings):
         server_version = "maidong-service/" + VERSION
 
         def log_message(self, fmt, *args):
-            log.debug("%s %s", self.address_string(), fmt % args)
+            log.debug("%s %s", self.address_string(), redact(fmt % args))
 
         def log_request(self, code="-", size="-"):
             t0 = getattr(self, "_t0", None)
-            log.debug("req#%s %s %s -> %s %s ms client=%s", getattr(self, "_rid", "-"), self.command, self.path, code,
+            log.debug("req#%s %s %s -> %s %s ms client=%s", getattr(self, "_rid", "-"), self.command, redact(self.path), code,
                       "%.0f" % ((time.time() - t0) * 1000) if t0 else "?", self.client_address[0])
 
         def begin(self):
@@ -363,7 +363,7 @@ def make_handler(cat, jobs, pool, mgr, settings):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:                                # noqa: BLE001
-                log.exception("req#%s GET %s", self._rid, self.path)
+                log.exception("req#%s GET %s", self._rid, redact(self.path))
                 try:
                     self.fail(500, str(e))
                 except OSError:
@@ -475,6 +475,80 @@ def make_handler(cat, jobs, pool, mgr, settings):
 
 
 # ---------------------------------------------------------------- settings and main
+class ConfigError(ValueError):
+    """A config problem. Messages name the config path (sources[1].password), never a secret value."""
+
+
+_VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}", re.S)
+_NOT_SECRET_FILE = {"pinyin_file"}      # real options that merely end in _file
+
+
+def load_secrets_env(path):
+    """Read KEY=VALUE lines (# comments, optional `export `, optional quotes) into os.environ without overriding what is set."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as e:
+        raise ConfigError("cannot read secrets file %s: %s" % (path, e.strerror or type(e).__name__)) from None
+    for n, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            raise ConfigError("%s line %d: expected KEY=VALUE" % (path, n))
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def _expand(value, where):
+    def sub(m):
+        name, default = m.group(1), m.group(2)
+        if name in os.environ:
+            return os.environ[name]
+        if default is not None:
+            return default
+        raise ConfigError("%s: environment variable %s is not set (and has no ${%s:-default})" % (where, name, name))
+    return _VAR.sub(sub, value)
+
+
+def resolve_secrets(node, where=""):
+    """Expand ${VAR} / ${VAR:-default} in every string, and turn "K_file": "/path" into "K": <file contents, stripped>."""
+    if isinstance(node, str):
+        return _expand(node, where or "config")
+    if isinstance(node, list):
+        return [resolve_secrets(v, "%s[%d]" % (where, i)) for i, v in enumerate(node)]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        here = "%s.%s" % (where, k) if where else k
+        if k.endswith("_file") and len(k) > 5 and k not in _NOT_SECRET_FILE and isinstance(v, str):
+            base = k[:-5]
+            if base in node:
+                raise ConfigError("%s: both %s and %s are set" % (here, base, k))
+            fpath = _expand(v, here)
+            try:
+                out[base] = Path(fpath).read_text(encoding="utf-8").strip()
+            except OSError as e:
+                raise ConfigError("%s: cannot read %s (%s)" % (here, fpath, e.strerror or type(e).__name__)) from None
+        else:
+            out[k] = resolve_secrets(v, here)
+    return out
+
+
+_SECRET_QS = re.compile(r"([?&](?:token|password|api_?key|apikey|t|s|p)=)[^&\s]*", re.I)
+
+
+def redact(text):
+    """Hide secret query parameters in a request line before it is logged."""
+    return _SECRET_QS.sub(r"\1***", text)
+
+
 def load_settings(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", default=os.environ.get("SERVICE_CONFIG", ""), help="JSON file; keys are the option names below, plus sources: [...]")
@@ -492,7 +566,15 @@ def load_settings(argv=None):
     ap.add_argument("--hold-mode", choices=("pace", "eta", "off"), help="what the app's download does while the split runs (env HOLD_MODE, default pace)")
     ap.add_argument("--original-url", action="store_true", default=None, help="also give each song an originalUrl")
     args = ap.parse_args(argv)
-    cfg = json.loads(Path(args.config).read_text(encoding="utf-8")) if args.config else {}
+    secrets_file = os.environ.get("SERVICE_SECRETS_FILE", "")
+    if secrets_file:
+        load_secrets_env(secrets_file)
+    elif args.config and (Path(args.config).resolve().parent / "secrets.env").is_file():
+        load_secrets_env(Path(args.config).resolve().parent / "secrets.env")
+    try:
+        cfg = resolve_secrets(json.loads(Path(args.config).read_text(encoding="utf-8"))) if args.config else {}
+    except ConfigError as e:
+        ap.error(str(e))
 
     def pick(cli, env, key, default, cast=lambda v: v):
         if cli is not None:

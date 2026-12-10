@@ -18,11 +18,30 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from sources import INSTR_RE, Source, guess_language, song_id
+from sources import AUDIO_EXT, INSTR_RE, Source, guess_language, song_id
 
 log = logging.getLogger("service.subsonic")
 API = "1.16.1"
 PAGE = 500
+FETCH_TIMEOUT = 180.0          # octo-fiesta downloads an external track upstream before the first byte (about 60 s seen)
+MIME_EXT = {"audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/flac": "flac", "audio/x-flac": "flac", "audio/mp4": "m4a",
+            "audio/x-m4a": "m4a", "audio/aac": "aac", "audio/ogg": "ogg", "audio/opus": "opus", "audio/wav": "wav",
+            "audio/x-wav": "wav"}
+
+
+def audio_suffix(s):
+    """File extension of a Subsonic song. External tracks from octo-fiesta report their provider as the suffix
+    ("AppleMusic", "GDStudio-Apple"), which is no extension at all: then use the content type, else mp3."""
+    suffix = (s.get("suffix") or "").lower().lstrip(".")
+    if "." + suffix in AUDIO_EXT:
+        return suffix
+    return MIME_EXT.get((s.get("contentType") or "").split(";")[0].strip().lower(), "mp3")
+
+
+def safe_part(text, default):
+    """One path component built from tags: no separators, no dots-only name (it would climb out of the cache folder)."""
+    text = (text or "").replace("/", "_").replace("\\", "_").strip()
+    return default if not text or set(text) == {"."} else text
 
 
 class SubsonicError(Exception):
@@ -90,8 +109,9 @@ class SubsonicSource(Source):
 
     def _row(self, s, old=None):
         title, singer, album = s.get("title") or "", s.get("artist") or "", s.get("album") or ""
-        suffix = s.get("suffix") or "mp3"
-        rel = s.get("path") or "%s/%s/%s - %s.%s" % (singer or "Unknown", album or "Unknown", s.get("track", 0), title, suffix)
+        suffix = audio_suffix(s)
+        rel = s.get("path") or "%s/%s/%s - %s.%s" % (safe_part(singer, "Unknown"), safe_part(album, "Unknown"), s.get("track", 0),
+                                                   safe_part(title, "Unknown"), suffix)
         pin, pin_full = self.pinyin.variants(title + " " + singer)
         row = dict(old) if old else {}
         row.update(id=song_id(self.name, str(s["id"])), source=self.name, rel=rel, dir=os.path.dirname(rel), ref=str(s["id"]),
@@ -150,7 +170,7 @@ class SubsonicSource(Source):
             tmp = dest.with_name(dest.name + ".part")
             t0 = time.time()
             try:
-                conn, r = self._open("download", {"id": song["ref"]}, timeout=60)
+                conn, r = self._open("download", {"id": song["ref"]}, timeout=FETCH_TIMEOUT)
                 if r.status != 200 or "json" in (r.getheader("Content-Type") or ""):
                     raise SubsonicError("download of %s failed: HTTP %d %s" % (song["ref"], r.status, r.read(200)[:200]))
                 with open(tmp, "wb") as f:

@@ -436,6 +436,27 @@ class SubsonicTest(unittest.TestCase):
         self.assertEqual(found, {"octo": 1})
         self.assertEqual(self.index.search("hello")[0]["source"], "octo")
 
+    def test_live_search_strips_the_query_from_the_artist_but_keeps_real_co_artists(self):
+        import subsonic
+        import pinyin as pin
+        fake = FakeSubsonic([sub_song(1, "Sunny Day", "Jay Chou, qingtian"), sub_song(2, "Duet qingtian", "A, B")])
+        try:
+            octo = subsonic.SubsonicSource("octo", fake.url, api_key="key", search_only=True, staging=self.tmp.name)
+            octo.bind(self.index, pin.Pinyin(None))
+            mgr = sources.SourceManager([octo], self.index)
+            self.assertEqual(mgr.live_search("qingtian"), {"octo": 2})
+            self.assertEqual(self.index.get(sources.song_id("octo", "s1"))["singer"], "Jay Chou")
+            self.assertEqual(self.index.get(sources.song_id("octo", "s2"))["singer"], "A, B")
+            self.assertNotIn("qingtian", self.index.get(sources.song_id("octo", "s1"))["rel"])
+            # a later search on the singer's initials must not hit the track through the query text
+            self.assertEqual([r["id"] for r in self.index.search("qingtian") if r["singer"] != "A, B"
+                              and "qingtian" not in r["title"].lower()], [])
+        finally:
+            fake.stop()
+        self.assertEqual(subsonic.strip_query_artist("Jay Chou, QingTian ", "qing tian"), "Jay Chou")
+        self.assertEqual(subsonic.strip_query_artist("A, B", "b"), "A")
+        self.assertEqual(subsonic.strip_query_artist("qingtian", "qingtian"), "qingtian")
+
 
 class HoldTest(unittest.TestCase):
     def job(self, **kw):

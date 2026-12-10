@@ -38,6 +38,31 @@ def audio_suffix(s):
     return MIME_EXT.get((s.get("contentType") or "").split(";")[0].strip().lower(), "mp3")
 
 
+def _norm(text):
+    return "".join(ch for ch in (text or "").casefold() if ch.isalnum())
+
+
+def strip_query_artist(artist, query, pinyin=None):
+    """octo-fiesta appends the search text to the artist of external hits ("Jay Chou, qingtian"). Drop trailing artist
+    components that equal the query (case, spaces and punctuation ignored; also when their pinyin spells it). A real
+    second artist is kept, and the first component is never dropped."""
+    q = _norm(query)
+    if not q or "," not in (artist or ""):
+        return artist
+    parts = [p.strip() for p in artist.split(",")]
+
+    def is_query(part):
+        if _norm(part) == q:
+            return True
+        if pinyin is not None and pinyin.available:
+            ini, full = pinyin.variants(part)
+            return q in (ini.split() + full.split()) and not part.isascii()
+        return False
+    while len(parts) > 1 and is_query(parts[-1]):
+        parts.pop()
+    return ", ".join(parts)
+
+
 def safe_part(text, default):
     """One path component built from tags: no separators, no dots-only name (it would climb out of the cache folder)."""
     text = (text or "").replace("/", "_").replace("\\", "_").strip()
@@ -150,7 +175,15 @@ class SubsonicSource(Source):
 
     def live_search(self, query, limit=20):
         res = self.call("search3", query=query, songCount=limit, artistCount=0, albumCount=0).get("searchResult3", {})
-        return [self._row(s, self.index.get(song_id(self.name, str(s["id"])))) for s in res.get("song", [])]
+        rows = []
+        for s in res.get("song", []):
+            # Query text octo adds to the artist must not reach singer/path/pinyin (it would match later searches).
+            # Rows polluted earlier are repaired when the same song is returned again: the id comes from the remote id.
+            s = dict(s, artist=strip_query_artist(s.get("artist") or "", query, self.pinyin))
+            if s.get("path"):
+                s["path"] = ""
+            rows.append(self._row(s, self.index.get(song_id(self.name, str(s["id"])))))
+        return rows
 
     # -- files
     def path_of(self, song):

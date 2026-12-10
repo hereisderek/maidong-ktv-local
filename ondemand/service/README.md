@@ -64,6 +64,8 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   `<data dir>/staging` when a song is played or split.
 * **search_only** (octo-fiesta): nothing is synced. `GET /api/search?q=` asks the server and adds the matches to the index, so
   they appear in the catalog and can be played.
+  octo appends the search text to the artist of external hits (`Jay Chou, qingtian`); trailing artist parts equal to the
+  query are dropped before indexing. Rows polluted earlier are fixed when a search returns the same song again.
 
 Sources are scanned and checked in parallel and their songs share one catalog. Keep passwords in the config file, not in the
 command line.

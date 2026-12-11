@@ -29,8 +29,18 @@ jobs:
       - name: Decode release keystore
         run: |
           # build.gradle 用 file("../../ktv_keystore.jks")(相對 app/), 即 workspace 上一層
-          echo "${{ secrets.KTV_KEYSTORE_B64 }}" | base64 -d > "$GITHUB_WORKSPACE/../ktv_keystore.jks"
-          ls -l "$GITHUB_WORKSPACE/../ktv_keystore.jks"
+          # secret 未設定(或 fork PR 讀不到)時是空檔, 簽名會報 "Tag number over 30".
+          # 此時改用臨時金鑰(alias/密碼與 app/build.gradle 一致)讓 CI 仍能完整編譯、R8、打包。
+          # 臨時金鑰簽出的 APK 無法覆蓋安裝正式版, 僅供驗證, 不要發佈。
+          KS="$GITHUB_WORKSPACE/../ktv_keystore.jks"
+          echo "${{ secrets.KTV_KEYSTORE_B64 }}" | base64 -d > "$KS" 2>/dev/null || true
+          if [ ! -s "$KS" ]; then
+            echo "::warning::KTV_KEYSTORE_B64 is not set; signing with a throwaway key (APK is not releasable)"
+            rm -f "$KS"
+            keytool -genkeypair -keystore "$KS" -storetype JKS -alias ktv -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass 123456 -keypass 123456 -dname "CN=ci-throwaway"
+          fi
+          ls -l "$KS"
 
       - name: Build release APK
         run: |

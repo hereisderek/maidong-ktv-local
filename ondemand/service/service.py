@@ -34,6 +34,7 @@ from catalog import Catalog
 from index import Index
 from pinyin import Pinyin
 from sources import LocalSource, SourceManager, VIDEO_EXT
+from jellyfin import JellyfinSource
 from subsonic import SubsonicSource
 from youtube import YouTubeSource
 from workers import PriorityGate, Worker, WorkerError, WorkerPool
@@ -733,6 +734,12 @@ def make_sources(settings):
             out.append(SubsonicSource(c["name"], c["url"], user=c.get("user", ""), password=c.get("password", ""), api_key=c.get("api_key", ""),
                                       search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging"),
                                       transcode=c.get("transcode", "mp3"), transcode_bitrate=c.get("transcode_bitrate", 256)))
+        elif kind == "jellyfin":
+            out.append(JellyfinSource(c["name"], c["url"], api_key=c.get("api_key", ""), user=c.get("user", ""), password=c.get("password", ""),
+                                      flavor=c.get("flavor", "jellyfin"), video=c.get("video", True), search_only=bool(c.get("search_only")),
+                                      staging=str(Path(settings["data_dir"]) / "staging"), transcode=c.get("transcode", "mp3"),
+                                      transcode_bitrate=c.get("transcode_bitrate", 256), item_types=c.get("item_types"),
+                                      exclude_paths=c.get("exclude_paths")))
         elif kind == "youtube":
             out.append(YouTubeSource(c["name"], ytdlp=c.get("ytdlp", "yt-dlp"), staging=str(Path(settings["data_dir"]) / "staging"),
                                      max_height=c.get("max_height", 720), search_limit=c.get("search_limit", 10),
@@ -754,7 +761,7 @@ def build(settings):
     sources = make_sources(settings)
     for s in sources:
         s.bind(index, pin)
-        if s.type == "subsonic":
+        if s.type in ("subsonic", "jellyfin"):
             s.lyrics_dir = Path(settings["cache_dir"]) / s.name / "_lyrics"
     mgr = SourceManager(sources, index, settings["scan_interval_s"], settings["full_scan_hours"])
     cat = Catalog(index, mgr.sources, settings["cache_dir"], settings["format"])

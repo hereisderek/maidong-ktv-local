@@ -54,6 +54,7 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   {"name": "local",  "type": "local",    "path": "/music"},
   {"name": "navi",   "type": "subsonic", "url": "http://saltbox:4533", "user": "me", "password": "..."},
   {"name": "octo",   "type": "subsonic", "url": "https://octo.example.org", "api_key": "...", "search_only": true},
+  {"name": "jf",     "type": "jellyfin", "url": "http://jellyfin:8096", "api_key": "${JF_API_KEY}", "flavor": "jellyfin", "video": true},
   {"name": "yt",     "type": "youtube",  "ytdlp": "/opt/tools/yt-dlp/yt-dlp", "max_height": 720, "search_limit": 10, "cache_days": 7,
    "js_runtime": "node:/usr/bin/node", "cookies_file": ""}
 ]}
@@ -72,6 +73,22 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   become `[mm:ss.xx]text`, the entry in the song's language first, then any synced, then unsynced) and then the legacy
   `getLyrics`. The result is cached as `<cache dir>/<source>/_lyrics/<id>.lrc`; no lyrics gives 404 (remembered for 1 h, a
   failed request for 30 s only). A server without the endpoint is skipped quietly. The scan makes no lyrics requests.
+* **jellyfin** (Jellyfin 10.8+, also Emby 4.x with `"flavor": "emby"`; one source type): `GET /Items?Recursive=true&IncludeItemTypes=Audio,MusicVideo`
+  paged with `StartIndex`/`Limit`. Auth is an `api_key`, or `user` + `password` (`/Users/AuthenticateByName`, renewed on a 401);
+  the token is sent in a header (`Authorization: MediaBrowser ... Token=` for Jellyfin, `X-Emby-Token` for Emby, which also lives
+  under `/emby`), never in a URL. Options: `"video": true` (default; `false` = music only), `"search_only"`, `"transcode"`
+  (default `mp3`, `""` = off) and `"transcode_bitrate"` (kbit/s, default 256).
+  The cheap scan compares the total count and the number of items saved since the last scan (`MinDateLastSaved`, time taken from
+  the server's `Date` header); a difference re-reads everything.
+  Audio other than mp3/aac/m4a is fetched through the server's transcoder (`/Audio/<id>/stream?audioCodec=mp3`) and served as `.mp3`.
+  Videos (MusicVideo; a `.mp4/.mkv/.mov/.ts/.avi` file, anything else becomes `.mp4`) are downloaded as the original
+  (`/Items/<id>/Download`, else the static stream). If the server reports codecs the app cannot play (not h264/hevc with aac/mp3) or
+  the container must change, the local ffmpeg converts the file; without ffmpeg that song fails with a clear message.
+  Lyrics: `GET /Audio/<id>/Lyrics` (Jellyfin 10.9+) becomes LRC (`[mm:ss.xx]` when synced), cached like Subsonic lyrics; 404 = none.
+  Tested against a real Emby 4.10 server (7,202 audio items; scan 2.6 s; FLAC fetched as a server-side MP3 transcode; an mp4 h264+aac
+  fetched as is). Two options came out of that: `"item_types": ["Audio","Episode"]` (a library of downloaded videos is typed
+  Episode or Video, not MusicVideo) and `"exclude_paths": ["/library.old/"]` (items whose server-side Path contains one of these
+  strings are skipped; a folder whose files are gone answers 404/500 on every fetch). Excluded items do not force a full rescan.
 * **search_only** (octo-fiesta): nothing is synced. `GET /api/search?q=` asks the server and adds the matches to the index, so
   they appear in the catalog and can be played.
   octo appends the search text to the artist of external hits (`Jay Chou, qingtian`); trailing artist parts equal to the
@@ -211,6 +228,7 @@ Command line > environment > `--config` JSON file (same key names, lower case).
 ## Not done yet
 
 * No own Subsonic API yet (planned: `/rest/*` with a virtual "Karaoke" folder), and no automatic prefetch ordered by what you play.
+* The Jellyfin/Emby source is tested against a fake server only (no real Jellyfin or Emby yet).
 * Subsonic lyrics are tested against a fake server only, not a real Navidrome or octo-fiesta (the sources themselves too).
 * `category` is always `全部`; `language` is guessed from the script.
 * Not tested with the app on a device. Unknown until then: whether the app's download manager accepts the slow download

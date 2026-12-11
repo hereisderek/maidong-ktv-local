@@ -346,8 +346,9 @@ def lyric_cache_file(self, song):
     return base / (song["id"] + ".lrc")
 
 
-def subsonic_lyric_path(self, song):
-    """Path of the cached .lrc for a song, fetching it first when needed; None when the server has no lyrics for it."""
+def subsonic_lyric_path(self, song, fetcher=None):
+    """Path of the cached .lrc for a song, fetching it first when needed; None when the server has no lyrics for it.
+    `fetcher(source, song) -> (text, definite)` replaces the Subsonic request (the Jellyfin source reuses this cache logic)."""
     dest = lyric_cache_file(self, song)
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
@@ -360,7 +361,7 @@ def subsonic_lyric_path(self, song):
         until = st["memo"].get(song["id"], 0.0)
         if time.time() < until:
             return None
-        text, definite = fetch_lyrics_text(self, song)
+        text, definite = (fetcher or fetch_lyrics_text)(self, song)
         if text:
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(dest.name + ".part")

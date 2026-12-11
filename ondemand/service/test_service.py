@@ -745,6 +745,314 @@ class AppFormatTest(unittest.TestCase):
         self.assertEqual(self.fake.streams[-1]["maxBitRate"], "320")
 
 
+class FakeJellyfin:
+    """Minimal Jellyfin/Emby server: public info, login, /Items (paged, search, MinDateLastSaved), Download, stream, lyrics."""
+
+    def __init__(self, items, flavor="jellyfin", key="jfkey"):
+        import urllib.parse as up
+        from http.server import BaseHTTPRequestHandler
+        self.items, self.flavor, self.key, self.calls, self.streams = items, flavor, key, [], []
+        self.changed, self.lyrics, self.user_pw, self.no_download = 0, {}, ("u", "pw"), False
+        self.logins, self.token = 0, key
+        self.media = {}                                          # id -> MediaSources
+        outer, prefix = self, ("/emby" if flavor == "emby" else "")
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def authed(self):
+                if outer.flavor == "emby":
+                    return self.headers.get("X-Emby-Token") == outer.token
+                auth = self.headers.get("Authorization", "")
+                return auth.startswith("MediaBrowser ") and ('Token="%s"' % outer.token) in auth
+
+            def send_body(self, code, data, ctype="application/json", length=True):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                if length:
+                    self.send_header("Content-Length", str(len(data)))
+                else:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                outer.calls.append(("POST", self.path, {}))
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                hdr = self.headers.get("X-Emby-Authorization" if outer.flavor == "emby" else "Authorization", "")
+                if self.path != prefix + "/Users/AuthenticateByName" or not hdr.startswith("MediaBrowser "):
+                    return self.send_body(400, b"{}")
+                if (body.get("Username"), body.get("Pw")) != outer.user_pw:
+                    return self.send_body(401, b"{}")
+                outer.logins += 1
+                outer.token = "tok%d" % outer.logins
+                self.send_body(200, json.dumps({"AccessToken": outer.token, "User": {"Id": "uid"}}).encode())
+
+            def do_GET(self):
+                u = up.urlsplit(self.path)
+                q = {k: v[0] for k, v in up.parse_qs(u.query).items()}
+                outer.calls.append(("GET", u.path, q))
+                if not u.path.startswith(prefix + "/"):
+                    return self.send_body(404, b"")
+                ep = u.path[len(prefix):]
+                if ep == "/System/Info/Public":
+                    return self.send_body(200, json.dumps({"ProductName": "Fake " + outer.flavor, "Version": "10.10.7"}).encode())
+                if not self.authed():
+                    return self.send_body(401, b"{}")
+                if ep == "/Items":
+                    types = q.get("IncludeItemTypes", "").split(",")
+                    hits = [x for x in outer.items if x["Type"] in types and (not q.get("SearchTerm") or q["SearchTerm"].lower() in x["Name"].lower())]
+                    if q.get("Ids"):
+                        hits = [x for x in outer.items if x["Id"] == q["Ids"]]
+                    if q.get("MinDateLastSaved"):
+                        hits = hits[:outer.changed]
+                    start, limit = int(q.get("StartIndex", 0)), int(q.get("Limit", 1000))
+                    out = {"Items": hits[start:start + limit], "TotalRecordCount": len(hits), "StartIndex": start}
+                    if q.get("Ids"):
+                        out["Items"] = [dict(x, MediaSources=outer.media.get(x["Id"], [])) for x in out["Items"]]
+                    return self.send_body(200, json.dumps(out).encode())
+                parts = ep.strip("/").split("/")
+                if len(parts) == 3 and parts[2] == "Download":
+                    if outer.no_download:
+                        return self.send_body(403, b"no")
+                    return self.send_body(200, b"ORIG" * 500 + parts[1].encode(), "application/octet-stream")
+                if len(parts) == 3 and parts[2] == "stream":
+                    outer.streams.append((parts[0], dict(q)))
+                    body = (b"MP3!" if parts[0] == "Audio" else b"STATIC") * 500 + parts[1].encode()
+                    return self.send_body(200, body, "audio/mpeg", length=False)       # a live transcode has no length
+                if len(parts) == 3 and parts[0] == "Audio" and parts[2] == "Lyrics":
+                    found = outer.lyrics.get(parts[1])
+                    if found == "boom":
+                        return self.send_body(500, b"x")
+                    return self.send_body(200, json.dumps(found).encode()) if found else self.send_body(404, b"{}")
+                self.send_body(404, b"")
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def stop(self):
+        self.server.shutdown()
+
+
+def jf_item(i, title, artist, album="Alb", ext="mp3", kind="Audio", ticks=2000000000):
+    return {"Id": "id%d" % i, "Name": title, "Type": kind, "Artists": [artist], "Album": album, "IndexNumber": i, "RunTimeTicks": ticks,
+            "ProductionYear": 2020, "Path": "/media/%s/%s.%s" % (artist, title, ext), "MediaType": "Video" if kind == "MusicVideo" else "Audio"}
+
+
+class JellyfinTest(unittest.TestCase):
+    flavor = "jellyfin"
+
+    def setUp(self):
+        import index as idx
+        import jellyfin
+        import pinyin as pin
+        self.jf, self.pin = jellyfin, pin
+        self.tmp = tempfile.TemporaryDirectory()
+        self.fake = FakeJellyfin([jf_item(i, "歌%d" % i, "歌手") for i in range(1, 8)] + [
+            jf_item(9, "Lossless", "Band", ext="flac"), jf_item(10, "The Clip", "Band", ext="mp4", kind="MusicVideo")], flavor=self.flavor)
+        self.index = idx.Index(":memory:")
+        jellyfin.PAGE = 3
+        self.src = self.make()
+
+    def make(self, **kw):
+        kw.setdefault("api_key", "jfkey")
+        src = self.jf.JellyfinSource("jf", self.fake.url, flavor=self.flavor, staging=self.tmp.name, **kw)
+        src.bind(self.index, self.pin.Pinyin(None))
+        src.lyrics_dir = Path(self.tmp.name) / "lyr"
+        return src
+
+    def tearDown(self):
+        self.fake.stop()
+        self.tmp.cleanup()
+
+    def test_exclude_paths_and_item_types_choose_what_is_listed(self):
+        stale = jf_item(20, "Gone", "Old")
+        stale["Path"] = "/media/library.old/Old/Gone.mp3"
+        ep = jf_item(21, "Lecture", "Channel", ext="mp4", kind="Episode")
+        ep["MediaType"] = "Video"
+        self.fake.items += [stale, ep]
+        plain = self.make()
+        plain.scan(full=True)
+        titles = {r["title"] for r in self.index.songs_of("jf")}
+        self.assertIn("Gone", titles)                            # default: Audio and MusicVideo, nothing excluded
+        self.assertNotIn("Lecture", titles)
+        src = self.make(item_types=["Audio", "Episode"], exclude_paths=["/library.old/"])
+        src.scan(full=True)
+        rows = {r["title"]: r for r in self.index.songs_of("jf")}
+        self.assertNotIn("Gone", rows)                           # the excluded path is dropped, and removed from the index
+        self.assertTrue(rows["Lecture"]["rel"].endswith(".mp4"))
+        self.assertEqual(src.scan(full=False), {"changed": False})   # exclusions do not force a rescan every time
+        self.assertNotIn("Gone", [s["title"] for s in src.live_search("Gone")])
+
+    def row(self, i):
+        return self.index.get(sources.song_id("jf", "id%d" % i))
+
+    def test_check_ok_and_wrong_key_and_unreachable(self):
+        r = self.src.check()
+        self.assertTrue(r["ok"], r)
+        self.assertIn("10.10.7", r["detail"])
+        bad = self.make(api_key="nope").check()
+        self.assertFalse(bad["ok"])
+        self.assertIn("HTTP 401", bad["detail"])
+        self.fake.stop()
+        down = self.jf.JellyfinSource("x", "http://127.0.0.1:1", api_key="k", timeout=1, flavor=self.flavor).check()
+        self.assertFalse(down["ok"])
+
+    def test_auth_header_goes_in_the_header_never_in_the_url(self):
+        self.src.check()
+        for method, path, q in self.fake.calls:
+            self.assertNotIn("jfkey", path + str(q))
+        self.assertTrue(all("/emby/" in c[1] for c in self.fake.calls) if self.flavor == "emby" else all("/emby" not in c[1] for c in self.fake.calls))
+
+    def test_scan_pages_maps_metadata_and_flags_the_video(self):
+        res = self.src.scan(full=True)
+        self.assertEqual(res["songs"], 9)
+        self.assertGreaterEqual(len([c for c in self.fake.calls if c[2].get("StartIndex")]), 2)      # several pages
+        r = self.row(1)
+        self.assertEqual((r["title"], r["singer"], r["album"], r["duration"], r["ref"]), ("歌1", "歌手", "Alb", 200.0, "id1"))
+        self.assertTrue(r["pinyin"])
+        self.assertTrue(self.row(10)["rel"].endswith(".mp4"))
+        import catalog
+        self.assertTrue(catalog.Song(self.row(10), self.src).video)
+        self.assertFalse(catalog.Song(self.row(1), self.src).video)
+
+    def test_video_off_skips_music_videos(self):
+        src = self.make(video=False)
+        self.assertEqual(src.scan(full=True)["songs"], 8)
+        self.assertIsNone(self.row(10))
+
+    def test_cheap_scan_uses_count_and_last_saved(self):
+        self.src.scan(full=True)
+        self.assertEqual(self.src.scan(full=False), {"changed": False})
+        self.fake.changed = 1                                   # something was saved since the last scan
+        self.assertTrue(self.src.scan(full=False)["changed"])
+        self.fake.changed = 0
+        self.fake.items.pop(0)                                  # a deletion changes the count
+        res = self.src.scan(full=False)
+        self.assertEqual((res["removed"], self.index.count("jf")), (1, 8))
+
+    def test_empty_answer_never_wipes_the_index(self):
+        self.src.scan(full=True)
+        self.fake.items.clear()
+        with self.assertRaises(Exception):
+            self.src.scan(full=True)
+        self.assertEqual(self.index.count("jf"), 9)
+
+    def test_live_search(self):
+        found = self.src.live_search("lossless")
+        self.assertEqual([r["title"] for r in found], ["Lossless"])
+        so = self.make(search_only=True)
+        self.assertEqual(so.scan(), {"skipped": "search only"})
+        self.assertEqual(sources.SourceManager([so], self.index).live_search("clip"), {"jf": 1})
+
+    def test_mp3_is_downloaded_unchanged_and_flac_goes_through_the_transcoder(self):
+        self.src.scan(full=True)
+        p = self.src.fetch(self.row(1))
+        self.assertEqual(p.suffix, ".mp3")
+        self.assertTrue(p.read_bytes().startswith(b"ORIG"))
+        self.assertTrue(any(c[1].endswith("/Items/id1/Download") for c in self.fake.calls))
+        q = self.src.fetch(self.row(9))
+        self.assertEqual(q.suffix, ".mp3")
+        self.assertTrue(q.read_bytes().startswith(b"MP3!"))
+        kind, params = self.fake.streams[0]
+        self.assertEqual((kind, params["AudioCodec"], params["Container"], params["AudioBitRate"], params["Static"]),
+                         ("Audio", "mp3", "mp3", "256000", "false"))
+        n = len(self.fake.calls)
+        self.src.fetch(self.row(9))                              # staged: no second request
+        self.assertEqual(len(self.fake.calls), n)
+        self.assertEqual(self.make(transcode="").path_of(self.row(9)).suffix, ".flac")
+
+    def test_download_not_permitted_falls_back_to_the_static_stream(self):
+        self.src.scan(full=True)
+        self.fake.no_download = True
+        self.assertTrue(self.src.fetch(self.row(2)).read_bytes().startswith(b"MP3!"))
+        self.assertEqual(self.fake.streams[0][1]["Static"], "true")
+
+    def test_video_with_playable_codecs_is_staged_as_is(self):
+        self.src.scan(full=True)
+        self.fake.media["id10"] = [{"Container": "mov,mp4,m4a,3gp,3g2,mj2", "MediaStreams": [{"Type": "Video", "Codec": "h264"}, {"Type": "Audio", "Codec": "aac"}]}]
+        p = self.src.fetch(self.row(10))
+        self.assertEqual(p.suffix, ".mp4")
+        self.assertTrue(p.read_bytes().startswith(b"ORIG"))
+
+    def test_video_with_unplayable_codec_is_converted_or_reported(self):
+        import shutil
+        self.src.scan(full=True)
+        self.fake.media["id10"] = [{"Container": "mp4", "MediaStreams": [{"Type": "Video", "Codec": "vp9"}, {"Type": "Audio", "Codec": "opus"}]}]
+        orig_which = shutil.which
+        shutil.which = lambda name: None if name == "ffmpeg" else orig_which(name)
+        try:
+            with self.assertRaises(self.jf.JellyfinError) as cm:
+                self.src.fetch(self.row(10))
+        finally:
+            shutil.which = orig_which
+        self.assertIn("ffmpeg is not installed", str(cm.exception))
+        self.assertFalse(list(Path(self.tmp.name).rglob("*.part*")))
+        # with ffmpeg the (fake, non-media) file cannot be converted: a clean error and nothing staged
+        if shutil.which("ffmpeg"):
+            with self.assertRaises(self.jf.JellyfinError):
+                self.src.fetch(self.row(10))
+            self.assertFalse(self.src.path_of(self.row(10)).exists())
+
+    def test_real_conversion_with_ffmpeg(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        src_file = Path(self.tmp.name) / "clip.webm"
+        subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=5:duration=1",
+                        "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libvpx", "-c:a", "libvorbis", str(src_file)], check=True)
+        data = src_file.read_bytes()
+        self.src.scan(full=True)
+        self.fake.media["id10"] = [{"Container": "mp4", "MediaStreams": [{"Type": "Video", "Codec": "vp8"}, {"Type": "Audio", "Codec": "vorbis"}]}]
+        self.src._download = lambda song, tmp: Path(tmp).write_bytes(data)
+        p = self.src.fetch(self.row(10))
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", str(p)], capture_output=True, text=True).stdout
+        self.assertEqual(sorted(probe.split()), ["aac", "h264"])
+
+    def test_lyrics_synced_unsynced_missing_and_error(self):
+        self.src.scan(full=True)
+        self.fake.lyrics["id1"] = {"Metadata": {"IsSynced": True}, "Lyrics": [{"Text": "second", "Start": 653000000}, {"Text": "first", "Start": 10000000}]}
+        self.fake.lyrics["id2"] = {"Metadata": {}, "Lyrics": [{"Text": "plain a"}, {"Text": "plain b"}]}
+        self.fake.lyrics["id3"] = "boom"
+        self.assertEqual(self.src.lyric_path(self.row(1)).read_text(encoding="utf-8").splitlines(), ["[00:01.00]first", "[01:05.30]second"])
+        self.assertEqual(self.src.lyric_path(self.row(2)).read_text(encoding="utf-8").splitlines(), ["plain a", "plain b"])
+        self.assertIsNone(self.src.lyric_path(self.row(4)))      # 404: none
+        self.assertIsNone(self.src.lyric_path(self.row(3)))      # 500: none now, retried soon
+        n = len([c for c in self.fake.calls if "Lyrics" in c[1]])
+        self.src.lyric_path(self.row(1))                         # cached on disk
+        self.assertEqual(len([c for c in self.fake.calls if "Lyrics" in c[1]]), n)
+
+    def test_user_password_login_and_relogin_on_expired_token(self):
+        src = self.make(api_key="", user="u", password="pw")
+        self.assertTrue(src.check()["ok"])
+        self.assertEqual(self.fake.logins, 1)
+        self.fake.token = "rotated"                              # the server forgot our token: a 401 makes the source log in again
+        self.assertEqual(len(src.live_search("歌")), 7)
+        self.assertEqual(self.fake.logins, 2)
+        bad = self.make(api_key="", user="u", password="wrong").check()
+        self.assertFalse(bad["ok"])
+        self.assertIn("login failed", bad["detail"])
+
+
+class EmbyTest(JellyfinTest):
+    flavor = "emby"
+
+    def test_emby_prefix_is_added_once(self):
+        self.assertTrue(self.src.base.endswith("/emby"))
+        self.assertEqual(self.jf.JellyfinSource("e", self.fake.url + "/emby", flavor="emby").base, self.fake.url + "/emby")
+
+    def test_make_sources_builds_the_source_from_config(self):
+        st = {"sources": [{"name": "e", "type": "jellyfin", "url": "http://x", "api_key": "k", "flavor": "emby", "video": False,
+                           "transcode_bitrate": 128}], "cache_dir": "/c", "data_dir": self.tmp.name}
+        s = service.make_sources(st)[0]
+        self.assertEqual((s.type, s.flavor, s.video, s.transcode_bitrate, s.base), ("jellyfin", "emby", False, 128, "http://x/emby"))
+
+
 class SlowSourceTest(unittest.TestCase):
     """/original and /main (hold_mode off) while a Subsonic source is slow to give the file."""
 

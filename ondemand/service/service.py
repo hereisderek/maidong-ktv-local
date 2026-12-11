@@ -36,6 +36,7 @@ from pinyin import Pinyin
 from sources import LocalSource, SourceManager, VIDEO_EXT
 from jellyfin import JellyfinSource
 from subsonic import SubsonicSource
+from youtube import YouTubeSource
 from workers import PriorityGate, Worker, WorkerError, WorkerPool
 
 VERSION = "0.3.0"
@@ -411,8 +412,13 @@ def make_handler(cat, jobs, pool, mgr, settings):
                     if u.path == "/api/search":
                         q = query.get("q", [""])[0]
                         base, limit = self.base_url(), int(query.get("limit", ["50"])[0])
-                        found = mgr.live_search(q) if q else {}
-                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in cat.search(q, limit)], "live": found})
+                        # type=youtube (comma separated): ask and list only sources of that type (the app's 云点播 tab)
+                        types = {t for t in query.get("type", [""])[0].split(",") if t}
+                        found = mgr.live_search(q, types=types) if q else {}
+                        hits = cat.search(q, limit * 4 if types else limit)
+                        if types:
+                            hits = [s for s in hits if s.src.type in types][:limit]
+                        return self.send_json(200, {"ok": True, "results": [catalog_entry(s, base, False) for s in hits], "live": found})
                     if u.path == "/api/workers":
                         return self.send_json(200, {"ok": True, "workers": pool.status()})
                 if u.path == "/":
@@ -734,6 +740,11 @@ def make_sources(settings):
                                       staging=str(Path(settings["data_dir"]) / "staging"), transcode=c.get("transcode", "mp3"),
                                       transcode_bitrate=c.get("transcode_bitrate", 256), item_types=c.get("item_types"),
                                       exclude_paths=c.get("exclude_paths")))
+        elif kind == "youtube":
+            out.append(YouTubeSource(c["name"], ytdlp=c.get("ytdlp", "yt-dlp"), staging=str(Path(settings["data_dir"]) / "staging"),
+                                     max_height=c.get("max_height", 720), search_limit=c.get("search_limit", 10),
+                                     cache_days=c.get("cache_days", 7), cookies_file=c.get("cookies_file", ""),
+                                     js_runtime=c.get("js_runtime", ""), player_client=c.get("player_client", ""), proxy=c.get("proxy", "")))
         else:
             raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]

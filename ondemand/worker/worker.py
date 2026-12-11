@@ -290,6 +290,24 @@ def run_cmd(cmd, cancel, on_stdout=None, on_stderr=None):
         raise RuntimeError("%s failed (%d): %s" % (Path(cmd[0]).name, proc.returncode, "".join(tail)[-600:].strip()))
 
 
+# What the separation backends (soundfile/librosa) open directly. Anything else (an mp4/mkv music video, m4a, aac, ogg, opus,
+# wma, ...) is first converted to WAV with ffmpeg: soundfile cannot open a video container ("Format not recognised").
+DIRECT_AUDIO = {".wav", ".flac", ".mp3"}
+
+
+def audio_input(path, workdir, timeout=900):
+    """The file to hand to a backend: `path` itself when it is plain audio, else a WAV of its first audio stream."""
+    path = Path(path)
+    if path.suffix.lower() in DIRECT_AUDIO:
+        return path
+    out = Path(workdir) / "input_audio.wav"
+    r = subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(path), "-vn", "-map", "0:a:0", "-c:a", "pcm_s16le",
+                        str(out)], capture_output=True, timeout=timeout)
+    if r.returncode != 0 or not out.exists():
+        raise RuntimeError("cannot read the audio of %s: %s" % (path.name, r.stderr.decode("utf-8", "replace").strip()[-300:] or "ffmpeg failed"))
+    return out
+
+
 def probe_duration(path):
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
@@ -1096,6 +1114,9 @@ class Manager:
                     report(min(0.97, (time.time() - t0) / est))
             threading.Thread(target=tick, daemon=True).start()
         try:
+            self._set(job, stage="Reading audio")
+            inp = audio_input(inp, work)
+            self._set(job, stage="Separating vocals (%s)" % name)
             stems = runner.separate(inp, work, report, cancel)
         finally:
             done.set()

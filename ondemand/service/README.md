@@ -53,7 +53,9 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
 {"sources": [
   {"name": "local",  "type": "local",    "path": "/music"},
   {"name": "navi",   "type": "subsonic", "url": "http://saltbox:4533", "user": "me", "password": "..."},
-  {"name": "octo",   "type": "subsonic", "url": "https://octo.example.org", "api_key": "...", "search_only": true}
+  {"name": "octo",   "type": "subsonic", "url": "https://octo.example.org", "api_key": "...", "search_only": true},
+  {"name": "yt",     "type": "youtube",  "ytdlp": "/opt/tools/yt-dlp/yt-dlp", "max_height": 720, "search_limit": 10, "cache_days": 7,
+   "js_runtime": "node:/usr/bin/node", "cookies_file": ""}
 ]}
 ```
 
@@ -74,6 +76,24 @@ request (`req#12 GET /song/... -> 200 41 ms`), per scanned folder, per database 
   they appear in the catalog and can be played.
   octo appends the search text to the artist of external hits (`Jay Chou, qingtian`); trailing artist parts equal to the
   query are dropped before indexing. Rows polluted earlier are fixed when a search returns the same song again.
+
+* **youtube** (spike, search only): `GET /api/search?q=` runs `yt-dlp -J --flat-playlist ytsearchN:<q>` and adds the matches
+  (video id as remote id; title and artist parsed from names like `Artist - Title (Official MV)`, noise words removed; album
+  `YouTube MV`; mixes over 15 min, live streams and channels skipped) to the index. The same query is answered from memory for
+  10 min. A played song is downloaded as H.264/AAC mp4 into `<data dir>/staging/<name>/<id>.mp4` (up to `max_height`, default 720;
+  format `bv*[vcodec^=avc1][height<=H]+ba[ext=m4a]/b[ext=mp4][height<=H]`, merged by ffmpeg), once per video id, and served as
+  `video/mp4` with the real Content-Length. The app plays the video with its original audio; the split worker takes the audio
+  and `/accompany` is made as for any song. Files unused for `cache_days` (default 7) are deleted. Options: `ytdlp` (path),
+  `max_height`, `search_limit`, `cache_days`, `cookies_file`, `js_runtime` (e.g. `node:/usr/bin/node`), `player_client`
+  (passed as `--extractor-args youtube:player_client=`), `proxy`. Failures reach the app as the usual 502: sign-in/bot check,
+  HTTP 403, no JavaScript runtime, missing ffmpeg, format not available, rate limit. `GET /api/sources` shows the yt-dlp version,
+  the JS runtime and whether ffmpeg is there.
+  Needs outside the standard library: the official `yt-dlp` single-file binary (it bundles the EJS solver scripts), **ffmpeg**
+  (merging), and since yt-dlp 2025.11.12 a **JavaScript runtime** (Deno 2.3+ is the default; Node 22+ needs `js_runtime`). Update
+  it often (`yt-dlp -U`): YouTube changes break it every few weeks.
+  **Legal and use:** YouTube's Terms of Service forbid downloading videos, and the videos are usually copyrighted. This source is
+  a personal-use experiment for your own home setup. Do not expose the service to others, do not share the downloaded files and
+  do not keep them longer than needed (`cache_days`). It can stop working at any time (PO tokens, sign-in checks, IP blocks).
 
 Sources are scanned and checked in parallel and their songs share one catalog. Keep passwords in the config file, not in the
 command line.

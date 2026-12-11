@@ -76,6 +76,7 @@ function openPage(name) {
   if (name === "search") updateCloudVisibility();
   if (name === "local" && !uiState.localLoaded) { uiState.localLoaded = true; loadLocal(true); }
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
+  if (name === "youtube") loadYoutubeStatus();
 }
 
 async function refresh() {
@@ -654,3 +655,124 @@ loadPlayerInfo();
 
 
 
+
+
+// ─── 云点播（YouTube 数据源，可开关）───
+const ytState = { enabled: false, available: true, loaded: false, busy: false };
+const pendingYtOrders = new Map();   // videoId -> true
+
+function fmtDuration(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function renderYoutubeState() {
+  const toggle = $("#ytToggle");
+  toggle.setAttribute("aria-checked", ytState.enabled ? "true" : "false");
+  $("#ytBody").classList.toggle("hidden", !ytState.enabled);
+  $("#ytSummary").textContent = ytState.enabled ? "已开启" : "已关闭";
+  $("#ytHint").textContent = !ytState.enabled ? "开启后可搜索 YouTube 并点播"
+    : ytState.available ? "搜到的歌曲会先下载到电脑，再自动加入歌单"
+    : "未找到 yt-dlp，请放到 yt-dlp\\yt-dlp.exe";
+}
+
+async function loadYoutubeStatus() {
+  try {
+    const data = await api("/api/v1/youtube/status");
+    ytState.enabled = !!data.enabled;
+    ytState.available = data.available !== false;
+    ytState.loaded = true;
+    renderYoutubeState();
+  } catch (error) { toast(error.message); }
+}
+
+$("#ytToggle").addEventListener("click", async () => {
+  const toggle = $("#ytToggle");
+  toggle.disabled = true;
+  try {
+    const data = await api("/api/v1/youtube/enabled", { method: "POST", body: JSON.stringify({ enabled: !ytState.enabled }) });
+    ytState.enabled = !!data.enabled;
+    ytState.available = data.available !== false;
+    renderYoutubeState();
+    toast(ytState.enabled ? "YouTube 云点播已开启" : "YouTube 云点播已关闭");
+  } catch (error) { toast(error.message); }
+  toggle.disabled = false;
+});
+
+async function searchYoutube() {
+  const query = $("#ytQuery").value.trim();
+  if (!query || ytState.busy) return;
+  ytState.busy = true;
+  $("#ytCount").textContent = "搜索中…";
+  $("#ytResults").innerHTML = "";
+  try {
+    const data = await api(`/api/v1/youtube/search?q=${encodeURIComponent(query)}`);
+    const songs = data.songs || [];
+    $("#ytCount").textContent = songs.length ? `${songs.length} 个结果` : "";
+    $("#ytResults").innerHTML = songs.map((song) =>
+      `<div class="song yt-song" data-video-id="${escapeHtml(song.id)}" data-title="${escapeHtml(song.title)}" data-channel="${escapeHtml(song.channel)}">
+        <img class="yt-thumb" loading="lazy" alt="" src="${escapeHtml(song.thumbnail)}">
+        <div class="info"><b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.channel)}${song.duration ? " · " + fmtDuration(song.duration) : ""}</p></div>
+        <button class="order yt-order">点歌</button>
+      </div>`).join("") || '<p class="yt-note">没有找到相关视频</p>';
+  } catch (error) {
+    $("#ytCount").textContent = "";
+    $("#ytResults").innerHTML = `<p class="yt-note">${escapeHtml(error.message)}</p>`;
+    // 在别的设备上被关掉了：同步开关状态
+    if (/已关闭/.test(error.message)) loadYoutubeStatus();
+  }
+  ytState.busy = false;
+}
+$("#ytForm").addEventListener("submit", (event) => { event.preventDefault(); searchYoutube(); });
+
+$("#ytResults").addEventListener("click", async (event) => {
+  const button = event.target.closest(".yt-order");
+  if (!button) return;
+  const row = button.closest(".yt-song");
+  const videoId = row.dataset.videoId;
+  if (pendingYtOrders.has(videoId)) return;
+  button.disabled = true;
+  button.textContent = "…";
+  try {
+    await api("/api/v1/youtube/order", { method: "POST", body: JSON.stringify({ id: videoId, title: row.dataset.title, channel: row.dataset.channel }) });
+    pendingYtOrders.set(videoId, true);
+    button.textContent = "下载中";
+    toast("开始下载，抓好会自动加入歌单");
+    pollYoutubeJobs();
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "点歌";
+    toast(error.message);
+  }
+});
+
+let ytPolling = false;
+async function pollYoutubeJobs() {
+  if (ytPolling || !pendingYtOrders.size) return;
+  ytPolling = true;
+  try {
+    while (pendingYtOrders.size) {
+      const data = await api("/api/v1/youtube/jobs");
+      for (const job of data.jobs || []) {
+        if (!pendingYtOrders.has(job.videoId)) continue;
+        const button = [...document.querySelectorAll(".yt-song")]
+          .find((row) => row.dataset.videoId === job.videoId)?.querySelector(".yt-order");
+        if (job.status === "done") {
+          pendingYtOrders.delete(job.videoId);
+          if (button) { button.textContent = "已点"; button.disabled = true; }
+          toast(`${job.title} 已加入歌单`);
+          refresh();
+        } else if (job.status === "failed") {
+          pendingYtOrders.delete(job.videoId);
+          if (button) { button.textContent = "重试"; button.disabled = false; }
+          toast(`下载失败：${job.error || "未知错误"}`);
+        } else if (button) {
+          button.textContent = job.progress ? `${job.progress}%` : "下载中";
+        }
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
+    }
+  } catch (_) { /* 下一次點歌會再啟動輪詢 */ }
+  ytPolling = false;
+}

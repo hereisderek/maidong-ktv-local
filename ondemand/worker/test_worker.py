@@ -109,6 +109,39 @@ def states_over_time(env, ids, seconds):
     return peak
 
 
+class AudioInputTest(unittest.TestCase):
+    """soundfile cannot open an mp4/m4a: the worker converts those to WAV before separating."""
+
+    def test_plain_audio_is_used_as_is_and_a_video_becomes_wav(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            mp3 = tmp / "a.mp3"
+            make_audio(mp3)
+            self.assertEqual(worker.audio_input(mp3, tmp), mp3)
+            mp4 = tmp / "mv.mp4"
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=10:duration=2",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", str(mp4)], check=True)
+            m4a = tmp / "a.m4a"
+            subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(mp3), "-c:a", "aac", str(m4a)], check=True)
+            for src in (mp4, m4a):
+                work = tmp / src.stem
+                work.mkdir()
+                out = worker.audio_input(src, work)
+                self.assertEqual(out.suffix, ".wav", src)
+                self.assertEqual(worker.probe_duration(out) // 1, 2.0, src)
+                info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(out)],
+                                      capture_output=True, text=True).stdout.split()
+                self.assertEqual(info, ["audio"], src)                     # no video stream is left in it
+
+    def test_unreadable_input_gives_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "x.mp4"
+            bad.write_bytes(b"not a video" * 50)
+            with self.assertRaises(RuntimeError) as cm:
+                worker.audio_input(bad, tmp)
+            self.assertIn("cannot read the audio of x.mp4", str(cm.exception))
+
+
 class BasicTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

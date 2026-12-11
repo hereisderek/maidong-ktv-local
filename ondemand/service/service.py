@@ -426,6 +426,36 @@ def make_handler(cat, jobs, pool, mgr, settings):
                 except OSError:
                     pass
 
+        def do_HEAD(self):
+            """Headers of what GET would send. The app's downloader sends HEAD first and needs the real Content-Length
+            (without it okdownload fails the block), so a main/original is fetched (cached for the GET that follows).
+            Never starts a split job."""
+            self.begin()
+            parts = [urllib.parse.unquote(p) for p in urllib.parse.urlsplit(self.path).path.strip("/").split("/")]
+            if len(parts) == 3 and parts[0] == "song":
+                song = cat.get(parts[1])
+                if not song:
+                    return self.fail_head(404)
+                if parts[2] in ("main", "original"):
+                    try:
+                        path = song.fetch()
+                    except Exception as e:                       # noqa: BLE001
+                        log.warning("HEAD %s: %s", song.rel, e)
+                        return self.fail_head(502)
+                    self.send_response(200)
+                    self.send_header("Content-Type", CTYPES.get(path.suffix.lower(), "application/octet-stream"))
+                    self.send_header("Content-Length", str(path.stat().st_size))
+                    return self.end_headers()
+                return self.fail_head(404)
+            self.send_response(200 if parts in (["health"], ["catalog.json"]) else 404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def fail_head(self, code):
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_POST(self):
             self.begin()
             u = urllib.parse.urlsplit(self.path)
@@ -695,7 +725,8 @@ def make_sources(settings):
             out.append(LocalSource(c["name"], c["path"], exclude=[settings["cache_dir"]]))
         elif kind == "subsonic":
             out.append(SubsonicSource(c["name"], c["url"], user=c.get("user", ""), password=c.get("password", ""), api_key=c.get("api_key", ""),
-                                      search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging")))
+                                      search_only=bool(c.get("search_only")), staging=str(Path(settings["data_dir"]) / "staging"),
+                                      transcode=c.get("transcode", "mp3"), transcode_bitrate=c.get("transcode_bitrate", 256)))
         else:
             raise ValueError("source %r: type %r is not supported" % (c.get("name"), kind))
     names = [s.name for s in out]
